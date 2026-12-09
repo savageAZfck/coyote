@@ -31,6 +31,31 @@ pub fn q4_quantize(vals: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Pack weights for ANEC int8 storage: same blockwise symmetric scheme
+/// as `q4_quantize` (block = 32, $q \in [-7, 7]$, fp16 scale
+/// $s = \max|w_i| / 7$) but returns the int8 codes and fp16 scales
+/// separately so the emitter can store `tensor<int8>` + scale blobs
+/// and let `constexpr_blockwise_shift_scale` dequantize on the fly.
+/// Dequantized values are bit-identical to `q4_quantize`'s output.
+pub fn q4_pack(vals: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    let mut qs = Vec::with_capacity(vals.len());
+    let mut ss = Vec::with_capacity(vals.len() / 32 + 1);
+    for chunk in vals.chunks(32) {
+        let max_abs = chunk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let scale = half::f16::from_f32(if max_abs == 0.0 { 1.0 } else { max_abs / 7.0 }).to_f32();
+        ss.push(scale);
+        for &v in chunk {
+            let q = if scale == 0.0 {
+                0.0
+            } else {
+                (v / scale).round().clamp(-7.0, 7.0)
+            };
+            qs.push(q as i8);
+        }
+    }
+    (qs, ss)
+}
+
 /// a lowered value: either a named mil tensor or a host scalar.
 #[derive(Debug, Clone)]
 enum V {
@@ -295,14 +320,17 @@ impl Lo {
         };
         // real weights via `@ "file::tensor"`; deterministic init otherwise
         let is_q4 = ty.dt == DType::Q4;
+        let init_raw = |expect: &[usize]| -> CResult<Vec<f32>> {
+            crate::weights::resolve(name, Some(expect), src.as_deref(), init_weight_dims).map_err(
+                |m| Diag {
+                    msg: m,
+                    line: 0,
+                    col: 0,
+                },
+            )
+        };
         let init = |expect: &[usize]| -> CResult<Vec<f32>> {
-            let mut v =
-                crate::weights::resolve(name, Some(expect), src.as_deref(), init_weight_dims)
-                    .map_err(|m| Diag {
-                        msg: m,
-                        line: 0,
-                        col: 0,
-                    })?;
+            let mut v = init_raw(expect)?;
             if is_q4 {
                 v = q4_quantize(&v);
             }
@@ -316,13 +344,42 @@ impl Lo {
                     return diag(format!("param {name} is not rank-2"), 0, 0);
                 }
                 let (k, n) = (ty.dims[0] as usize, ty.dims[1] as usize);
-                let w = init(&[n, k])?;
-                let fname = format!("{mil_name}.bin");
-                self.blobs.push((fname.clone(), f16_bytes(&w)));
-                let _ = writeln!(
-                    self.consts,
-                    "        tensor<fp16, [{n}, {k}]> {mil_name} = const()[val = tensor<fp16, [{n}, {k}]>(BLOBFILE(path = string(\"{fname}\"), offset = uint64(0)))];"
-                );
+                if is_q4 && k % 32 == 0 {
+                    // int8-blockwise storage: pack the q4 grid as int8 +
+                    // fp16 scales; constexpr_blockwise_shift_scale
+                    // dequantizes on the fly — same values q4_quantize
+                    // produces, ~half the weight bytes.
+                    let w = init_raw(&[n, k])?;
+                    let (qs, ss) = q4_pack(&w);
+                    let ks = k / 32;
+                    let qf = format!("{mil_name}_q8.bin");
+                    let sf = format!("{mil_name}_qs.bin");
+                    self.blobs.push((
+                        qf.clone(),
+                        qs.iter().map(|&q| q as u8).collect::<Vec<u8>>(),
+                    ));
+                    self.blobs.push((sf.clone(), f16_bytes(&ss)));
+                    let _ = writeln!(
+                        self.consts,
+                        "        tensor<int8, [{n}, {k}]> {mil_name}_q8 = const()[val = tensor<int8, [{n}, {k}]>(BLOBFILE(path = string(\"{qf}\"), offset = uint64(0)))];"
+                    );
+                    let _ = writeln!(
+                        self.consts,
+                        "        tensor<fp16, [{n}, {ks}]> {mil_name}_qs = const()[val = tensor<fp16, [{n}, {ks}]>(BLOBFILE(path = string(\"{sf}\"), offset = uint64(0)))];"
+                    );
+                    let _ = writeln!(
+                        self.consts,
+                        "        tensor<fp16, [{n}, {k}]> {mil_name} = constexpr_blockwise_shift_scale(data = {mil_name}_q8, scale = {mil_name}_qs);"
+                    );
+                } else {
+                    let w = init(&[n, k])?;
+                    let fname = format!("{mil_name}.bin");
+                    self.blobs.push((fname.clone(), f16_bytes(&w)));
+                    let _ = writeln!(
+                        self.consts,
+                        "        tensor<fp16, [{n}, {k}]> {mil_name} = const()[val = tensor<fp16, [{n}, {k}]>(BLOBFILE(path = string(\"{fname}\"), offset = uint64(0)))];"
+                    );
+                }
             }
             // Transposed matmul weight for `x @ w.T` where `w` is declared `[N, K]`
             // (so `w.T` has shape `[K, N]`): file/init order is `[K, N]`, transpose
@@ -1134,6 +1191,7 @@ impl Lo {
                         self.needs_grad(grad, depth + 1)
                     }
                     TStmt::StateUpdate { expr, .. } => self.needs_grad(expr, depth + 1),
+                    TStmt::Swap { .. } => false,
                     TStmt::Expr(t) => self.needs_grad(t, depth + 1),
                 }) || self.needs_grad(ret, depth + 1)
             }
@@ -2282,9 +2340,28 @@ impl Lo {
                     AssignOp::Sub => "sub",
                     AssignOp::Mul => "mul",
                     AssignOp::Div => "real_div",
+                    AssignOp::Xor => {
+                        return diag(
+                            "'^=' has no tensor-backend lowering — reversible programs run through the rev stratum",
+                            0,
+                            0,
+                        )
+                    }
                 };
                 let nv = self.emit_op(&ty, format!("{opname}(x = {cn}, y = {en})"), ct || et);
                 self.bind(name, nv);
+            }
+            // `x <=> y` lowers to a pure rebind: names are SSA-ish
+            // value references, so swapping is exchanging the bindings.
+            TStmt::Swap { left, right } => {
+                let lv = self.lookup(left);
+                let rv = self.lookup(right);
+                if let Some(v) = rv {
+                    self.bind(left, v);
+                }
+                if let Some(v) = lv {
+                    self.bind(right, v);
+                }
             }
             TStmt::Expr(e) => {
                 self.expr(e)?;
@@ -2373,6 +2450,7 @@ fn contig_ios(p: &TProgram) -> HashMap<String, bool> {
                         TStmt::StateUpdate { expr, .. } => {
                             walk(expr, trainable, statenames, marks, p)
                         }
+                        TStmt::Swap { .. } => {}
                         TStmt::Expr(t) => walk(t, trainable, statenames, marks, p),
                     }
                 }
@@ -2391,6 +2469,7 @@ fn contig_ios(p: &TProgram) -> HashMap<String, bool> {
                 walk(grad, &trainable, &statenames, &mut marks, p)
             }
             TStmt::StateUpdate { expr, .. } => walk(expr, &trainable, &statenames, &mut marks, p),
+            TStmt::Swap { .. } => {}
             TStmt::Expr(t) => walk(t, &trainable, &statenames, &mut marks, p),
         }
     }

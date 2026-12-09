@@ -15,6 +15,8 @@ pub mod lexer;
 pub mod lower;
 pub mod parser;
 pub mod repl;
+pub mod rev_lower;
+pub mod revck;
 pub mod typeck;
 pub mod vm;
 pub mod wasm;

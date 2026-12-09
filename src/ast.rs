@@ -213,6 +213,10 @@ pub enum Target {
     Ane,
     Gpu,
     Enc,
+    /// reversible stratum — `rev fn` programs are bijective by
+    /// construction; every one carries a compiler-derived,
+    /// oracle-verified inverse (`uncall` runs it backwards).
+    Rev,
 }
 
 impl Target {
@@ -221,6 +225,7 @@ impl Target {
             Target::Ane => "ane",
             Target::Gpu => "gpu",
             Target::Enc => "enc",
+            Target::Rev => "rev",
         }
     }
 }
@@ -258,6 +263,10 @@ pub struct Fn {
     pub dims: Vec<Sp<String>>,
     pub args: Vec<(Sp<String>, Sp<Ty>)>,
     pub ret: Option<Sp<Ty>>,
+    /// `inv name` clause — the declared inverse for `rev fn`s whose
+    /// inverse can't be fully auto-derived. Verified by oracle:
+    /// `inv∘f = id` must hold on the domain.
+    pub inv: Option<Sp<String>>,
     pub body: Vec<Sp<Stmt>>,
 }
 
@@ -268,6 +277,9 @@ pub struct Fn {
 #[derive(Debug, Clone)]
 pub struct HFn {
     pub name: String,
+    /// `rev host fn` — bijective host function; revck enforces the
+    /// reversible subset and rev_lower derives `{name}_inv`.
+    pub rev: bool,
     pub args: Vec<(Sp<String>, Sp<HTy>)>,
     pub ret: Option<Sp<HTy>>,
     pub det: DetMode,
@@ -314,6 +326,28 @@ pub enum Stmt {
         then: Vec<Sp<Stmt>>,
         els: Vec<Sp<Stmt>>,
     },
+    /// reversible stratum: `if test { S } else { T } fi assert` —
+    /// dual-branch conditional (Janus semantics). `test` must hold on
+    /// entry to the taken branch; `assertion` must hold on exit.
+    /// Inversion swaps their roles.
+    RevIf {
+        test: Sp<Expr>,
+        assertion: Sp<Expr>,
+        then: Vec<Sp<Stmt>>,
+        els: Vec<Sp<Stmt>>,
+    },
+    /// reversible stratum: `x <=> y` — exchange two values.
+    /// Trivially self-inverse.
+    Swap {
+        left: Sp<Expr>,
+        right: Sp<Expr>,
+    },
+    /// reversible stratum: `uncall f(args)` — execute the
+    /// compiler-derived inverse of `f` (Janus `uncall`).
+    Uncall {
+        name: Sp<String>,
+        args: Vec<Sp<Expr>>,
+    },
     /// host stratum: `match e { Pat => { ... } }`
     Match {
         expr: Sp<Expr>,
@@ -346,6 +380,9 @@ pub enum AssignOp {
     Sub,
     Mul,
     Div,
+    /// `^=` — xor-assign. Self-inverse; the reversible update
+    /// primitive (Janus `!=`).
+    Xor,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +404,11 @@ pub enum Expr {
     Transpose(Box<Sp<Expr>>),
     /// `f(a, b, dim = last)` — named args allowed.
     Call(String, Vec<Sp<Expr>>, Vec<(Sp<String>, Sp<Expr>)>),
+    /// `uncall f(args)` — expression-position inverse call (Janus).
+    /// Host stratum: resolves `f`'s declared `inv` name or derived
+    /// `{f}_inv` and dispatches that program. Pure — same value
+    /// discipline as `Call`.
+    Uncall(String, Vec<Sp<Expr>>),
     /// `x[i]` / `x[a..b]` — index/slice (v1: literal or generic indices only).
     Index(Box<Sp<Expr>>, Vec<Sp<Index>>),
     /// `s.field` — struct/state field access.

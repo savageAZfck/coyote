@@ -371,6 +371,23 @@ impl P {
                 self.expect(&Tok::RBrace)?;
                 Ok(sp(Expr::MapLit(items), l, c))
             }
+            Tok::Uncall => {
+                // atom() already consumed `uncall` — parse `name(args)`.
+                let name = self.ident()?;
+                self.expect(&Tok::LParen)?;
+                let mut args = Vec::new();
+                if self.peek() != &Tok::RParen {
+                    loop {
+                        args.push(self.expr()?);
+                        if self.eat(&Tok::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                Ok(sp(Expr::Uncall(name.v, args), l, c))
+            }
             Tok::Ident(s) => {
                 let is_struct_lit = self.peek() == &Tok::LBrace
                     && !s.contains("::")
@@ -452,7 +469,9 @@ impl P {
     fn stmt(&mut self, host: bool) -> CResult<Sp<Stmt>> {
         let (l, c) = self.at();
         match self.peek().clone() {
-            Tok::If | Tok::Match | Tok::While | Tok::For | Tok::Break | Tok::Continue if !host => {
+            // `if` is allowed through: `.. fi` makes it a reversible
+            // dual-branch; a plain `if` is rejected later by typeck.
+            Tok::Match | Tok::While | Tok::For | Tok::Break | Tok::Continue if !host => {
                 diag("control flow is host-stratum — wrap it in `host fn`", l, c)
             }
             Tok::Match => {
@@ -517,7 +536,41 @@ impl P {
                 } else {
                     Vec::new()
                 };
+                // `fi <expr>` — the exit assertion that makes the
+                // conditional reversible (Janus dual-branch if).
+                if self.eat(&Tok::Fi) {
+                    let assertion = self.expr()?;
+                    self.eat(&Tok::Semi);
+                    return Ok(sp(
+                        Stmt::RevIf {
+                            test: cond,
+                            assertion,
+                            then,
+                            els,
+                        },
+                        l,
+                        c,
+                    ));
+                }
                 Ok(sp(Stmt::If { cond, then, els }, l, c))
+            }
+            Tok::Uncall => {
+                self.bump();
+                let name = self.ident()?;
+                self.expect(&Tok::LParen)?;
+                let mut args = Vec::new();
+                if self.peek() != &Tok::RParen {
+                    loop {
+                        args.push(self.expr()?);
+                        if self.eat(&Tok::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                self.eat(&Tok::Semi);
+                Ok(sp(Stmt::Uncall { name, args }, l, c))
             }
             Tok::While => {
                 self.bump();
@@ -589,12 +642,20 @@ impl P {
                 let save = self.i;
                 let target = self.postfix()?;
                 let (l2, c2) = self.at();
+                // `x <=> y` — the swap: trivially self-inverse.
+                if self.peek() == &Tok::SwapOp {
+                    self.bump();
+                    let right = self.postfix()?;
+                    self.eat(&Tok::Semi);
+                    return Ok(sp(Stmt::Swap { left: target, right }, l2, c2));
+                }
                 let op = match self.peek() {
                     Tok::Eq => Some(AssignOp::Set),
                     Tok::PlusEq => Some(AssignOp::Add),
                     Tok::MinusEq => Some(AssignOp::Sub),
                     Tok::StarEq => Some(AssignOp::Mul),
                     Tok::SlashEq => Some(AssignOp::Div),
+                    Tok::CaretEq => Some(AssignOp::Xor),
                     _ => None,
                 };
                 if let Some(op) = op {
@@ -664,11 +725,15 @@ impl P {
             } else if self.peek() == &Tok::Gpu {
                 self.bump();
                 target = crate::ast::Target::Gpu;
+            } else if self.peek() == &Tok::Rev {
+                self.bump();
+                target = crate::ast::Target::Rev;
             }
         } else {
             match target {
                 crate::ast::Target::Gpu => self.expect(&Tok::Gpu)?,
                 crate::ast::Target::Enc => self.expect(&Tok::Enc)?,
+                crate::ast::Target::Rev => self.expect(&Tok::Rev)?,
                 _ => {}
             }
         }
@@ -705,6 +770,13 @@ impl P {
         } else {
             None
         };
+        // `inv name` — declared inverse for rev fns whose inverse
+        // can't be fully auto-derived. Oracle verifies inv∘f = id.
+        let inv = if self.eat(&Tok::Inv) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         let body = self.block(false)?;
         Ok(sp(
             Fn {
@@ -714,6 +786,7 @@ impl P {
                 dims,
                 args,
                 ret,
+                inv,
                 body,
             },
             l,
@@ -722,7 +795,8 @@ impl P {
     }
 
     /// `host [det|stoch] fn name(arg: hty, ...) [-> hty] [cap c1, c2] { stmt* }`
-    fn host_fn_decl(&mut self, pre_det: DetMode) -> CResult<Sp<HFn>> {
+    /// `rev host fn` — the reversible host stratum (caller passes `rev`).
+    fn host_fn_decl(&mut self, pre_det: DetMode, rev: bool) -> CResult<Sp<HFn>> {
         let (l, c) = self.at(); // at `host`
         self.expect(&Tok::Host)?;
         let det = if pre_det != DetMode::Auto {
@@ -774,6 +848,7 @@ impl P {
         Ok(sp(
             HFn {
                 name,
+                rev,
                 args,
                 ret,
                 det,
@@ -826,6 +901,7 @@ impl P {
         Ok(sp(
             HFn {
                 name,
+                rev: false,
                 args,
                 ret,
                 det: DetMode::Det,
@@ -874,6 +950,19 @@ impl P {
                 Tok::Enc => decls.push(Decl::Fn(
                     self.fn_decl_target(crate::ast::Site::Local, crate::ast::Target::Enc)?,
                 )),
+                Tok::Rev
+                    if matches!(
+                        self.t.get(self.i + 1).map(|x| &x.tok),
+                        Some(Tok::Host)
+                    ) =>
+                {
+                    // `rev host fn` — the reversible host stratum.
+                    self.bump();
+                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Auto, true)?));
+                }
+                Tok::Rev => decls.push(Decl::Fn(
+                    self.fn_decl_target(crate::ast::Site::Local, crate::ast::Target::Rev)?,
+                )),
                 Tok::Mesh => decls.push(Decl::Fn(
                     self.fn_decl_target(crate::ast::Site::Mesh, crate::ast::Target::Ane)?,
                 )),
@@ -913,14 +1002,14 @@ impl P {
                     self.expect(&Tok::RBrace)?;
                     decls.push(Decl::Treaty { name, allow, deny });
                 }
-                Tok::Host => decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Auto)?)),
+                Tok::Host => decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Auto, false)?)),
                 Tok::Det => {
                     self.bump();
-                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Det)?));
+                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Det, false)?));
                 }
                 Tok::Stoch => {
                     self.bump();
-                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Stoch)?));
+                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Stoch, false)?));
                 }
                 Tok::Reflex => decls.push(Decl::HostFn(self.reflex_decl()?)),
                 Tok::Extern => {

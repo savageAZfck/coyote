@@ -1,0 +1,431 @@
+//! rev_lower — derive the compiler-generated inverse of a `rev fn`.
+//!
+//! Runs after `revck` has proven the v1 signature discipline:
+//! `rev fn f(state: T, ctx...) -> T` with a single `var v = state`
+//! thread, pure lets, bijective updates, and `v` as the tail. The
+//! derived inverse swaps the signature — it takes the forward output
+//! plus the ctx args and returns the recovered state:
+//!
+//! ```text
+//! rev fn f(s: T, k: K) -> T { var v = s; v += e1; v ^= e2; v }
+//!   ⇒
+//! rev fn f_inv(out: T, k: K) -> T {
+//!     var v = out;   // re-seed from the output
+//!     <pure lets, forward order — they are time-invariant>
+//!     v ^= e2;       // Xor is self-inverse
+//!     v -= e1;       // Add inverts to Sub
+//!     v              // tail = recovered state
+//! }
+//! ```
+//!
+//! Correctness argument (Bennett ordering): every update RHS reads
+//! only params, ctx args, and lets — revck bans state-arg and var
+//! captures — so each RHS evaluates identically in forward and
+//! inverse passes. Reversing statement order and inverting each op
+//! therefore walks the trajectory backward exactly.
+//!
+//! A `rev fn` with an `inv name` clause is skipped: that inverse is
+//! hand-written and oracle-verified instead of derived.
+
+use crate::ast::{sp, AssignOp, Expr, Fn, HFn, Sp, Stmt, Target};
+
+/// invert a compound-assign op — Add↔Sub, Xor is self-inverse.
+/// Set/Mul/Div never reach here (revck rejects them).
+fn inv_op(op: AssignOp) -> AssignOp {
+    match op {
+        AssignOp::Add => AssignOp::Sub,
+        AssignOp::Sub => AssignOp::Add,
+        AssignOp::Xor => AssignOp::Xor,
+        other => other,
+    }
+}
+
+/// derive the inverse `Fn` for a rev fn that passed revck.
+/// Returns `None` when the fn declared `inv name` (hand-written
+/// inverse) or doesn't match the derivable v1 shape.
+pub fn inverse_fn(f: &Fn) -> Option<Fn> {
+    if f.inv.is_some() || f.args.is_empty() {
+        return None;
+    }
+    let ret = f.ret.clone()?;
+    let (l, c) = f
+        .args
+        .first()
+        .map(|(n, _)| (n.line, n.col))
+        .unwrap_or((0, 0));
+
+    // inverse signature: `out` carries the forward return type, then
+    // the ctx args verbatim; return type is the state arg's type.
+    let mut args = Vec::with_capacity(f.args.len());
+    args.push((sp("out".to_string(), l, c), ret.clone()));
+    args.extend(f.args[1..].iter().cloned());
+
+    // find the state var name — revck guarantees exactly one `var`
+    // seeded from args[0]; fall back gracefully if absent.
+    let state_arg = f.args[0].0.v.clone();
+    let vname = f
+        .body
+        .iter()
+        .find_map(|s| match &s.v {
+            Stmt::Let {
+                name,
+                mutable: true,
+                expr,
+                ..
+            } if matches!(&expr.v, Expr::Ident(n) if *n == state_arg) => Some(name.v.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "__rev_state".to_string());
+
+    let mut body: Vec<Sp<Stmt>> = Vec::with_capacity(f.body.len() + 2);
+
+    // 1. re-seed the state var from `out`
+    body.push(sp(
+        Stmt::Let {
+            name: sp(vname.clone(), l, c),
+            hty: None,
+            ty: None,
+            mutable: true,
+            expr: sp(Expr::Ident("out".to_string()), l, c),
+        },
+        l,
+        c,
+    ));
+
+    // 2. pure lets in forward order — revck restricts them to
+    //    params/ctx/other lets, so they are time-invariant and their
+    //    let→let dependencies stay satisfied.
+    for s in &f.body {
+        if let Stmt::Let {
+            mutable: false, ..
+        } = s.v
+        {
+            body.push(s.clone());
+        }
+    }
+
+    // 3. updates in reverse order with inverted ops
+    for s in f.body.iter().rev() {
+        match &s.v {
+            Stmt::Assign { name, op, expr } => {
+                body.push(sp(
+                    Stmt::Assign {
+                        name: name.clone(),
+                        op: inv_op(*op),
+                        expr: expr.clone(),
+                    },
+                    s.line,
+                    s.col,
+                ));
+            }
+            Stmt::Swap { .. } => {
+                // self-inverse — emit as-is (unreachable under v1 revck,
+                // kept for when multi-thread rev fns land)
+                body.push(s.clone());
+            }
+            Stmt::Expr(_) | Stmt::Let { .. } => {
+                // discarded expressions are pure — dropping them is
+                // exact; the var-init was replaced by the new seed.
+            }
+            _ => {}
+        }
+    }
+
+    // 4. tail: the recovered state
+    body.push(sp(Stmt::Expr(sp(Expr::Ident(vname), l, c)), l, c));
+
+    let inv_name = f
+        .inv
+        .as_ref()
+        .map(|i| i.v.clone())
+        .unwrap_or_else(|| format!("{}_inv", f.name));
+
+    Some(Fn {
+        name: inv_name,
+        target: Target::Rev,
+        site: f.site,
+        dims: f.dims.clone(),
+        args,
+        ret: Some(f.args[0].1.clone()),
+        inv: None,
+        body,
+    })
+}
+
+/// collect every derivable inverse for a program's rev fns — tensor
+/// `rev fn`s and `rev host fn`s alike.
+pub fn inverses(p: &crate::ast::Program) -> Vec<crate::ast::Decl> {
+    let structs: std::collections::HashMap<String, Vec<String>> = p
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            crate::ast::Decl::Struct { name, fields, .. } => Some((
+                name.v.clone(),
+                fields.iter().map(|(n, _)| n.v.clone()).collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    p.decls
+        .iter()
+        .filter_map(|d| match d {
+            crate::ast::Decl::Fn(f) if f.v.target == Target::Rev => {
+                inverse_fn(&f.v).map(|inv| {
+                    crate::ast::Decl::Fn(sp(inv, f.line, f.col))
+                })
+            }
+            crate::ast::Decl::HostFn(f) if f.v.rev => {
+                inverse_hfn(&f.v, &structs).map(|inv| {
+                    crate::ast::Decl::HostFn(sp(inv, f.line, f.col))
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// ================= `rev host fn` inverses =================
+//
+// Same discipline as tensor inverses, on host types: the inverse
+// takes the forward output plus ctx args and returns the recovered
+// state. Struct state unpacks field-by-field (`var x = out.field`);
+// the tail repacks `S { field: var, ... }`. `RevIf` inverts
+// Janus-style — assertion becomes the entry test, test becomes the
+// exit assertion, branches keep their correspondence with inverted
+// contents. Host rev fns have no `inv` clause in v1 — the inverse
+// is always derived as `{name}_inv`.
+
+use crate::ast::HTy;
+
+/// invert a block of host statements (Bennett order — reverse
+/// iteration). Pure `let`s are time-invariant under revck rules, so
+/// they are re-emitted at the top of the inverted block: updates
+/// inside the block may reference them, and branch scope is
+/// preserved.
+fn inv_hblock(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
+    for s in stmts {
+        if let Stmt::Let {
+            mutable: false, ..
+        } = s.v
+        {
+            out.push(s.clone());
+        }
+    }
+    for s in stmts.iter().rev() {
+        inv_hstmt(s, out);
+    }
+}
+
+/// flip a composition call: `g(x, ...)` ↔ `uncall g(x, ...)`.
+fn invert_call_expr(e: &Sp<Expr>) -> Sp<Expr> {
+    match &e.v {
+        Expr::Call(g, args, named) if named.is_empty() => {
+            sp(Expr::Uncall(g.clone(), args.clone()), e.line, e.col)
+        }
+        Expr::Uncall(g, args) => sp(
+            Expr::Call(g.clone(), args.clone(), Vec::new()),
+            e.line,
+            e.col,
+        ),
+        _ => e.clone(),
+    }
+}
+
+/// invert one host statement into `out`.
+fn inv_hstmt(s: &Sp<Stmt>, out: &mut Vec<Sp<Stmt>>) {
+    match &s.v {
+        Stmt::Assign { name, op, expr } => {
+            // `x = g(x, ...)` (forward composition) inverts to
+            // `x = uncall g(x, ...)`, and vice versa. Compound updates
+            // invert by op as before.
+            let expr = if *op == AssignOp::Set {
+                invert_call_expr(expr)
+            } else {
+                expr.clone()
+            };
+            out.push(sp(
+                Stmt::Assign {
+                    name: name.clone(),
+                    op: inv_op(*op),
+                    expr,
+                },
+                s.line,
+                s.col,
+            ));
+        }
+        Stmt::RevIf {
+            test,
+            assertion,
+            then,
+            els,
+        } => {
+            // `if t {S} else {T} fi a` — `a` is true iff the then-branch
+            // ran. Inverse: `if a {inv(S)} else {inv(T)} fi t` — the
+            // branches keep their correspondence (a-true means S ran),
+            // contents invert, predicates swap roles.
+            let mut it = Vec::new();
+            inv_hblock(then, &mut it);
+            let mut ie = Vec::new();
+            inv_hblock(els, &mut ie);
+            out.push(sp(
+                Stmt::RevIf {
+                    test: assertion.clone(),
+                    assertion: test.clone(),
+                    then: it,
+                    els: ie,
+                },
+                s.line,
+                s.col,
+            ));
+        }
+        Stmt::Swap { .. } => out.push(s.clone()), // self-inverse
+        // seed inits, pure lets (hoisted), discarded exprs, and the
+        // return tail are all handled by the caller.
+        _ => {}
+    }
+}
+
+/// the seed expr a state var was declared with, as (var, field):
+/// `var x = st` → (x, None); `var x = st.f` → (x, Some(f)).
+fn seed_field(s: &Sp<Stmt>, state_arg: &str) -> Option<(String, Option<String>)> {
+    if let Stmt::Let {
+        name,
+        mutable: true,
+        expr,
+        ..
+    } = &s.v
+    {
+        match &expr.v {
+            Expr::Ident(n) if *n == state_arg => {
+                return Some((name.v.clone(), None));
+            }
+            Expr::Field(base, fname)
+                if matches!(&base.v, Expr::Ident(n) if *n == state_arg) =>
+            {
+                return Some((name.v.clone(), Some(fname.v.clone())));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// derive the inverse `HFn` for a `rev host fn` that passed revck.
+/// `structs` maps struct name → decl-order field names.
+pub fn inverse_hfn(
+    f: &HFn,
+    structs: &std::collections::HashMap<String, Vec<String>>,
+) -> Option<HFn> {
+    if !f.rev || f.args.is_empty() {
+        return None;
+    }
+    let ret = f.ret.clone()?;
+    let (l, c) = (f.args[0].0.line, f.args[0].0.col);
+    let state_arg = f.args[0].0.v.clone();
+
+    let mut args = Vec::with_capacity(f.args.len());
+    args.push((sp("out".to_string(), l, c), ret.clone()));
+    args.extend(f.args[1..].iter().cloned());
+
+    // state vars in declaration order, with their field (struct) or
+    // scalar marker
+    let seeds: Vec<(String, Option<String>)> = f
+        .body
+        .iter()
+        .filter_map(|s| seed_field(s, &state_arg))
+        .collect();
+
+    let mut body: Vec<Sp<Stmt>> = Vec::with_capacity(f.body.len() + 2);
+    // 1. re-seed every state var from `out` — scalar: `var v = out`;
+    //    struct: `var x = out.<field>`
+    for (vname, field) in &seeds {
+        let seed_expr = match field {
+            None => sp(Expr::Ident("out".to_string()), l, c),
+            Some(fld) => sp(
+                Expr::Field(
+                    Box::new(sp(Expr::Ident("out".to_string()), l, c)),
+                    sp(fld.clone(), l, c),
+                ),
+                l,
+                c,
+            ),
+        };
+        body.push(sp(
+            Stmt::Let {
+                name: sp(vname.clone(), l, c),
+                hty: None,
+                ty: None,
+                mutable: true,
+                expr: seed_expr,
+            },
+            l,
+            c,
+        ));
+    }
+    // 2. pure lets, forward order (time-invariant under revck rules)
+    for s in &f.body {
+        if let Stmt::Let {
+            mutable: false, ..
+        } = s.v
+        {
+            body.push(s.clone());
+        }
+    }
+    // 3. reversed updates / inverted RevIfs
+    inv_hblock_tail(&f.body, &mut body);
+    // 4. return — scalar: `return v`; struct: `return S { f: var, .. }`
+    let tail = match &f.args[0].1.v {
+        HTy::Struct(sname) => {
+            let fields = structs.get(sname)?.clone();
+            // var seeded from each field
+            let mut lit_fields = Vec::with_capacity(fields.len());
+            for fld in &fields {
+                let var = seeds
+                    .iter()
+                    .find(|(_, sf)| sf.as_deref() == Some(fld.as_str()))
+                    .map(|(v, _)| v.clone())?;
+                lit_fields.push((
+                    sp(fld.clone(), l, c),
+                    sp(Expr::Ident(var), l, c),
+                ));
+            }
+            sp(
+                Stmt::Return(Some(sp(
+                    Expr::StructLit(sp(sname.clone(), l, c), lit_fields),
+                    l,
+                    c,
+                ))),
+                l,
+                c,
+            )
+        }
+        _ => {
+            let vname = seeds.first().map(|(v, _)| v.clone())?;
+            sp(
+                Stmt::Return(Some(sp(Expr::Ident(vname), l, c))),
+                l,
+                c,
+            )
+        }
+    };
+    body.push(tail);
+
+    Some(HFn {
+        name: format!("{}_inv", f.name),
+        rev: true,
+        args,
+        ret: Some(f.args[0].1.clone()),
+        det: f.det,
+        caps: None,
+        is_reflex: false,
+        body,
+    })
+}
+
+/// reversed non-let statements of the top-level body — seeds and
+/// pure lets are already emitted, so skip them here.
+fn inv_hblock_tail(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
+    for s in stmts.iter().rev() {
+        inv_hstmt(s, out);
+    }
+}

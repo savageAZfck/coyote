@@ -34,6 +34,7 @@ enum Op {
     MulI,
     DivI,
     ModI,
+    XorI,
     NegI,
     AddF,
     SubF,
@@ -611,6 +612,7 @@ impl Bc {
                             (AssignOp::Mul, RTy::F64) => Op::MulF,
                             (AssignOp::Div, RTy::I64) => Op::DivI,
                             (AssignOp::Div, RTy::F64) => Op::DivF,
+                            (AssignOp::Xor, RTy::I64) => Op::XorI,
                             _ => return Err("compile: bad assign op".into()),
                         };
                         self.emit(aop);
@@ -1865,6 +1867,7 @@ impl Vm {
                     Val::I,
                 )?,
                 Op::ModI => self.ibi(|a, b| if b == 0 { 0 } else { a % b }, Val::I)?,
+                Op::XorI => self.ibi(|a, b| a ^ b, Val::I)?,
                 Op::NegI => {
                     let a = self.stack.pop().unwrap();
                     match a {
@@ -3255,6 +3258,20 @@ impl Vm {
                 Ok(Val::V(Rc::new(RefCell::new(
                     lines.iter().map(|l| Val::S(Rc::from(l.as_str()))).collect(),
                 ))))
+            }
+            "bitand" | "bitor" | "bitxor" | "shl" | "shr" | "rotl" | "ror" => {
+                let (a, b) = (args[0].as_i().unwrap_or(0), args[1].as_i().unwrap_or(0));
+                let r = match NATIVE_NAMES[ni as usize] {
+                    "bitand" => a & b,
+                    "bitor" => a | b,
+                    "bitxor" => a ^ b,
+                    "shl" => a.wrapping_shl(b as u32),
+                    "shr" => ((a as u64).wrapping_shr(b as u32)) as i64,
+                    "rotl" => a.rotate_left((b & 63) as u32),
+                    "ror" => a.rotate_right((b & 63) as u32),
+                    _ => unreachable!(),
+                };
+                Ok(Val::I(r))
             }
             other => Err(format!("unimplemented native {other}")),
         }

@@ -106,6 +106,21 @@ pub const NATIVE_NAMES: &[&str] = &[
     "dyld_carve", // (str name, str out) -> str — carve cached image to disk (cap `dissect`+`fs`)
     "bin_diff", // (str old, str new) -> str — evidence diff JSON (cap `dissect`)
     "disasm_at", // (str path, str addr) -> [str] — linear disasm at vaddr (cap `dissect`)
+    "bitand", // (i64, i64) -> i64 — pure bitwise and (rev-safe)
+    "bitor",  // (i64, i64) -> i64 — pure bitwise or (rev-safe)
+    "bitxor", // (i64, i64) -> i64 — pure bitwise xor (rev-safe)
+    "shl",    // (i64, i64) -> i64 — shift left, amount masked to 0..63
+    "shr",    // (i64, i64) -> i64 — shift right (logical), masked
+    "rotl",   // (i64, i64) -> i64 — rotate left, masked
+    "ror",    // (i64, i64) -> i64 — rotate right, masked
+];
+
+/// natives that are pure functions of their arguments — no effects,
+/// no capabilities, deterministic. `rev host fn` bodies may call
+/// these (they are the ARX primitive set); every other call stays
+/// banned inside reversible host code.
+pub const PURE_NATIVE_NAMES: &[&str] = &[
+    "bitand", "bitor", "bitxor", "shl", "shr", "rotl", "ror",
 ];
 
 /// Capabilities required by a native — a native may need more than one
@@ -295,6 +310,9 @@ struct Hk {
     glist: Vec<(String, GVal, RTy)>,
     /// state block name → field name → global idx
     states: HashMap<String, HashMap<String, u32>>,
+    /// `rev fn` name → its inverse program name (`inv` clause target
+    /// or the derived `{name}_inv`) — `uncall` resolves through this.
+    rev_invs: HashMap<String, String>,
     /// call-graph tracking per current fn index
     cur_fn: usize,
     callees: Vec<HashSet<(usize, usize, usize)>>,
@@ -710,6 +728,21 @@ impl Hk {
                     return self.expr(&pos[0], env, loops);
                 }
                 self.call(name, pos, env, loops, l, c)
+            }
+            Expr::Uncall(name, args) => {
+                // Janus `uncall` — dispatch the callee's inverse program:
+                // the `inv` clause target, or the derived `{name}_inv`.
+                let inv = match self.rev_invs.get(name) {
+                    Some(i) => i.clone(),
+                    None => {
+                        return diag(
+                            format!("`uncall {name}` — `{name}` is not a `rev fn`"),
+                            l,
+                            c,
+                        )
+                    }
+                };
+                self.call(&inv, args, env, loops, l, c)
             }
             Expr::Index(base, idxs) => {
                 if idxs.len() != 1 {
@@ -1379,6 +1412,13 @@ impl Hk {
                 }
                 Ok(RTy::Str)
             }
+            "bitand" | "bitor" | "bitxor" | "shl" | "shr" | "rotl" | "ror" => {
+                arity(2)?;
+                if args[0].ty != RTy::I64 || args[1].ty != RTy::I64 {
+                    return diag(format!("{name}(a: i64, b: i64) expected"), l, c);
+                }
+                Ok(RTy::I64)
+            }
             _ => diag(format!("unknown native {name}"), l, c),
         }
     }
@@ -1600,6 +1640,10 @@ impl Hk {
                     AssignOp::Add => match vty {
                         RTy::I64 | RTy::F64 | RTy::Str => {}
                         _ => return diag("+= needs i64/f64/str", l, c),
+                    },
+                    AssignOp::Xor => match vty {
+                        RTy::I64 => {}
+                        _ => return diag("^= needs i64", l, c),
                     },
                     _ => match vty {
                         RTy::I64 | RTy::F64 => {}
@@ -1884,6 +1928,161 @@ impl Hk {
                 Ok(HS::Return(te))
             }
             Stmt::Expr(e) => Ok(HS::Expr(self.expr(e, env, loops)?)),
+            // `uncall f(args);` — statement position: dispatch the
+            // inverse program and discard the result (Janus `uncall`).
+            Stmt::Uncall { name, args } => {
+                let e = sp(Expr::Uncall(name.v.clone(), args.clone()), l, c);
+                Ok(HS::Expr(self.expr(&e, env, loops)?))
+            }
+            // `if test { S } else { T } fi assertion` — Janus dual-branch.
+            // Forward semantics: run the branch `test` selects, then the
+            // assertion must hold on exit — it is appended to both
+            // branches as `if assertion {} else { die() }`. The assertion
+            // is the reversibility contract: its truth value must
+            // identify the branch taken so the inverse can route.
+            Stmt::RevIf {
+                test,
+                assertion,
+                then,
+                els,
+            } => {
+                if els.is_empty() {
+                    return diag(
+                        "`fi` needs an `else` branch — reversible conditionals are dual",
+                        l,
+                        c,
+                    );
+                }
+                let tc = self.expr(test, env, loops)?;
+                if tc.ty != RTy::Bool {
+                    return diag(
+                        format!("`fi` test needs bool, found {}", self.show(&tc.ty)),
+                        test.line,
+                        test.col,
+                    );
+                }
+                let ac = self.expr(assertion, env, loops)?;
+                if ac.ty != RTy::Bool {
+                    return diag(
+                        format!(
+                            "`fi` assertion needs bool, found {}",
+                            self.show(&ac.ty)
+                        ),
+                        assertion.line,
+                        assertion.col,
+                    );
+                }
+                let die = self.call("die", &[], env, loops, l, c)?;
+                // Janus dual-if: the assertion must hold after the
+                // then-branch and NOT hold after the else-branch — it
+                // discriminates which branch ran, which is what makes
+                // the conditional invertible.
+                let check_then = HS::If {
+                    cond: ac.clone(),
+                    then: Vec::new(),
+                    els: vec![HS::Expr(die.clone())],
+                };
+                let check_els = HS::If {
+                    cond: ac,
+                    then: vec![HS::Expr(die)],
+                    els: Vec::new(),
+                };
+                env.push(HashMap::new());
+                let mut t = self.stmts(then, env, ret, loops)?;
+                env.pop();
+                env.push(HashMap::new());
+                let mut e = self.stmts(els, env, ret, loops)?;
+                env.pop();
+                t.push(check_then);
+                e.push(check_els);
+                Ok(HS::If {
+                    cond: tc,
+                    then: t,
+                    els: e,
+                })
+            }
+            // `x <=> y` — exchange two mutable cells. Desugars through a
+            // temp: `var t = x; x = y; y = t`. Self-inverse by
+            // construction — running it twice restores both operands.
+            // HS has no Seq node, so the triple rides an always-true
+            // guard — same trick the parser uses for other desugars.
+            Stmt::Swap { left, right } => {
+                let lname = match &left.v {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return diag(
+                            "`<=>` operands must be plain mutable names",
+                            left.line,
+                            left.col,
+                        )
+                    }
+                };
+                let rname = match &right.v {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return diag(
+                            "`<=>` operands must be plain mutable names",
+                            right.line,
+                            right.col,
+                        )
+                    }
+                };
+                for (n, e) in [(&lname, left), (&rname, right)] {
+                    match lookup(env, n) {
+                        Some((_, true)) => {}
+                        _ => {
+                            return diag(
+                                format!("`<=>` needs mutable vars — `{n}` is not one"),
+                                e.line,
+                                e.col,
+                            )
+                        }
+                    }
+                }
+                let tmp = format!("__swap_{}_{}", l, c);
+                let lty = lookup(env, &lname).map(|(t, _)| t.clone()).unwrap();
+                let rty = lookup(env, &rname).map(|(t, _)| t.clone()).unwrap();
+                if lty != rty {
+                    return diag(
+                        format!(
+                            "`<=>` needs same-typed vars — {} vs {}",
+                            self.show(&lty),
+                            self.show(&rty)
+                        ),
+                        l,
+                        c,
+                    );
+                }
+                let var = |n: &str, ty: RTy| HT {
+                    e: HE::Var(n.to_string()),
+                    ty,
+                };
+                let seq = vec![
+                    HS::Let {
+                        name: tmp.clone(),
+                        mutable: true,
+                        expr: var(&lname, lty.clone()),
+                    },
+                    HS::Assign {
+                        name: lname.clone(),
+                        op: AssignOp::Set,
+                        expr: var(&rname, rty.clone()),
+                    },
+                    HS::Assign {
+                        name: rname.clone(),
+                        op: AssignOp::Set,
+                        expr: var(&tmp, lty),
+                    },
+                ];
+                Ok(HS::If {
+                    cond: HT {
+                        e: HE::Bool(true),
+                        ty: RTy::Bool,
+                    },
+                    then: seq,
+                    els: Vec::new(),
+                })
+            }
         }
     }
 }
@@ -1933,12 +2132,33 @@ pub(crate) fn check(
         sealed: HashSet::new(),
         glist: Vec::new(),
         states: HashMap::new(),
+        rev_invs: HashMap::new(),
         cur_fn: 0,
         callees: vec![HashSet::new(); nfns],
         direct_caps: vec![Vec::new(); nfns],
         direct_stoch: vec![None; nfns],
         direct_steering: vec![None; nfns],
     };
+    // `uncall` resolution — every `rev fn` maps to its inverse program:
+    // the `inv` clause's declared name, else the derived `{name}_inv`.
+    for d in &p.decls {
+        match d {
+            Decl::Fn(f) if f.v.target == Target::Rev => {
+                let inv = f
+                    .v
+                    .inv
+                    .as_ref()
+                    .map(|i| i.v.clone())
+                    .unwrap_or_else(|| format!("{}_inv", f.v.name));
+                hk.rev_invs.insert(f.v.name.clone(), inv);
+            }
+            Decl::HostFn(f) if f.v.rev => {
+                hk.rev_invs
+                    .insert(f.v.name.clone(), format!("{}_inv", f.v.name));
+            }
+            _ => {}
+        }
+    }
     // Built-in sovereign organ enums: `Reflex` (axon) and `Decision` (akicita),
     // unless overridden by an explicit declaration in source.
     if !enums.iter().any(|(n, _)| n == "Reflex") {
@@ -2388,6 +2608,12 @@ pub(crate) fn check(
                     s
                 }
                 Expr::Field(b, _) => prov(&b.v, vars, name_idx, is_stoch, det_params, fnames)?,
+                Expr::Uncall(_, args) => args
+                    .iter()
+                    .map(|a| prov(&a.v, vars, name_idx, is_stoch, det_params, fnames))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .any(|b| b),
                 Expr::Call(n, args, named) => {
                     if n == "verify" {
                         // attestation: the programmer asserts the value was

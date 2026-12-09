@@ -709,6 +709,7 @@ impl<'a> FnGen<'a> {
                             (RTy::I64, AssignOp::Sub) => self.code.push(0x7d),
                             (RTy::I64, AssignOp::Mul) => self.code.push(0x7e),
                             (RTy::I64, AssignOp::Div) => self.code.push(0x7f),
+                            (RTy::I64, AssignOp::Xor) => self.code.push(0x85),
                             (RTy::F64, _) => {
                                 let tb = self.tmp();
                                 let ta = self.tmp();

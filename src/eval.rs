@@ -1222,6 +1222,7 @@ impl<'a> Evaluator<'a> {
                         self.needs_grad_d(grad, depth + 1)
                     }
                     TStmt::StateUpdate { expr, .. } => self.needs_grad_d(expr, depth + 1),
+                    TStmt::Swap { .. } => false,
                     TStmt::Expr(t) => self.needs_grad_d(t, depth + 1),
                 }) || self.needs_grad_d(ret, depth + 1)
             }
@@ -1281,6 +1282,22 @@ impl<'a> Evaluator<'a> {
                 let v = self.expr(expr)?;
                 let nv = match op {
                     AssignOp::Set => v,
+                    // `^=` — bitwise xor on the f32 bit pattern. Self-inverse
+                    // and exact: the reversible update primitive.
+                    AssignOp::Xor => {
+                        let (cn, vn) = match (&cur, &v) {
+                            (Val::V(c), _) => (c.len(), v.vec(c.len())),
+                            (Val::S(_), Val::V(x)) => (x.len(), v.vec(x.len())),
+                            _ => (1, v.vec(1)),
+                        };
+                        let c = cur.vec(cn);
+                        Val::V(
+                            c.iter()
+                                .zip(&vn)
+                                .map(|(&a, &b)| f32::from_bits(a.to_bits() ^ b.to_bits()))
+                                .collect(),
+                        )
+                    }
                     AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div => {
                         let (cn, vn) = match (&cur, &v) {
                             (Val::V(c), _) => (c.len(), v.vec(c.len())),
@@ -1319,6 +1336,16 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 self.env.last_mut().unwrap().insert(key.clone(), v);
+            }
+            TStmt::Swap { left, right } => {
+                let a = self.lookup(left);
+                let b = self.lookup(right);
+                if let Some(v) = b {
+                    self.env.last_mut().unwrap().insert(left.clone(), v);
+                }
+                if let Some(v) = a {
+                    self.env.last_mut().unwrap().insert(right.clone(), v);
+                }
             }
             TStmt::Expr(e) => {
                 self.expr(e)?;

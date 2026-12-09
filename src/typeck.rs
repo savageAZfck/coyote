@@ -108,6 +108,13 @@ pub enum TStmt {
         port: String,
         expr: Typed,
     },
+    /// `x <=> y` — exchange two bound names. Self-inverse; the
+    /// reversible swap primitive. Only reachable on `rev fn` bodies
+    /// (revck) or tensor fns that opt into it.
+    Swap {
+        left: String,
+        right: String,
+    },
     Expr(Typed),
 }
 
@@ -279,6 +286,11 @@ impl Ck {
         let (l, c) = (e.line, e.col);
         match &e.v {
             Expr::Try(_) => diag("`?` is host-stratum only — not a tensor op", l, c),
+            Expr::Uncall(..) => diag(
+                "`uncall` is host-stratum — tensor `rev fn`s are self-contained",
+                l,
+                c,
+            ),
             Expr::Lit(f) => Ok(Typed {
                 e: TExpr::Lit(*f),
                 ty: CTy::scalar(DType::F32),
@@ -1114,6 +1126,48 @@ impl Ck {
                         out.push(TStmt::Expr(te));
                     }
                 }
+                Stmt::Swap { left, right } => {
+                    let lname = match &left.v {
+                        Expr::Ident(n) => n.clone(),
+                        _ => {
+                            return diag(
+                                "`<=>` operands must be plain variable names",
+                                left.line,
+                                left.col,
+                            )
+                        }
+                    };
+                    let rname = match &right.v {
+                        Expr::Ident(n) => n.clone(),
+                        _ => {
+                            return diag(
+                                "`<=>` operands must be plain variable names",
+                                right.line,
+                                right.col,
+                            )
+                        }
+                    };
+                    if env.get(&lname).is_none() || env.get(&rname).is_none() {
+                        return diag(
+                            "`<=>` operands must both be bound tensor names",
+                            s.line,
+                            s.col,
+                        );
+                    }
+                    out.push(TStmt::Swap {
+                        left: lname,
+                        right: rname,
+                    });
+                }
+                // reversible control-flow forms — tensor stratum is
+                // straight-line; these land with host-stratum rev (P4+).
+                Stmt::RevIf { .. } | Stmt::Uncall { .. } => {
+                    return diag(
+                        "reversible control-flow forms (`fi`, `uncall`) are not yet supported on the tensor stratum",
+                        s.line,
+                        s.col,
+                    )
+                }
             }
         }
         Ok((out, last))
@@ -1608,6 +1662,22 @@ impl Ck {
 /// organism-aware entry point: every concrete ane fn becomes a
 /// program; host fns check against their signatures.
 pub fn check_all(p: &Program) -> CResult<Checked> {
+    // reversibility is checked on the AST before any lowering — a
+    // `rev fn` that fails revck never reaches typeck.
+    crate::revck::check(p)?;
+    // synthesize compiler-derived inverses for `rev fn`s without an
+    // `inv` clause — they compile as ordinary tensor programs, so
+    // `uncall`/direct calls resolve through the normal program table.
+    let inv_decls = crate::rev_lower::inverses(p);
+    let p2;
+    let p = if inv_decls.is_empty() {
+        p
+    } else {
+        p2 = Program {
+            decls: p.decls.iter().cloned().chain(inv_decls).collect(),
+        };
+        &p2
+    };
     let (mut ck, invariants, caps, provenance, hostfns, externs, structs, enums, tables) =
         collect(p)?;
     if hostfns.is_empty() {

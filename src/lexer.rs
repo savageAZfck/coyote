@@ -49,6 +49,10 @@ pub enum Tok {
     Out,
     DirIn,
     Return,
+    Rev,
+    Uncall,
+    Fi,
+    Inv,
 
     // punctuation
     LParen,
@@ -79,6 +83,8 @@ pub enum Tok {
     MinusEq,
     StarEq,
     SlashEq,
+    CaretEq,
+    SwapOp,
     EqEq,
     Ne,
     Lt,
@@ -139,6 +145,10 @@ fn kw(s: &str) -> Option<Tok> {
         "out" => Tok::Out,
         "dirin" => Tok::DirIn,
         "return" => Tok::Return,
+        "rev" => Tok::Rev,
+        "uncall" => Tok::Uncall,
+        "fi" => Tok::Fi,
+        "inv" => Tok::Inv,
         _ => return None,
     })
 }
@@ -336,7 +346,17 @@ pub fn lex(src: &str) -> CResult<Vec<Lexed>> {
             } else {
                 Tok::Not
             }),
-            '<' => pushat!(if it.peek() == Some(&'=') {
+            '^' => pushat!(if it.peek() == Some(&'=') {
+                bump(&mut it, &mut line, &mut col);
+                Tok::CaretEq
+            } else {
+                return diag("unexpected '^' — did you mean '^='?", l, cl);
+            }),
+            '<' => pushat!(if it.peek() == Some(&'=') && it.clone().nth(1) == Some('>') {
+                bump(&mut it, &mut line, &mut col);
+                bump(&mut it, &mut line, &mut col);
+                Tok::SwapOp
+            } else if it.peek() == Some(&'=') {
                 bump(&mut it, &mut line, &mut col);
                 Tok::Le
             } else {
