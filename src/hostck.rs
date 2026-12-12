@@ -94,6 +94,8 @@ pub const NATIVE_NAMES: &[&str] = &[
     "erase", // (str subject, str payload) -> str — certified erasure (camazotz, cap `erase`)
     "read_file", // (str path) -> str (cap `fs`)
     "write_file", // (str path, str content) -> unit (cap `fs`)
+    "write_bytes", // (str path, [i64] bytes 0..255) -> unit — raw binary emission (cap `fs`)
+    "write_safetensors_i64", // (str path, str tensor, [i64] shape, [i64] data) -> unit — I64 safetensors (cap `fs`)
     "cortex_ask", // (str prompt) -> str — SLICKS bridge (cap `cortex`, stoch)
     "sha256", // (str) -> str — hex sha-256, det (firing chain, dedupe fingerprints)
     "parse_num", // (str) -> f64 — NaN on non-numeric, det (threshold triggers)
@@ -129,7 +131,7 @@ pub fn native_caps(name: &str) -> &'static [&'static str] {
     match name {
         "propose_patch" => &["patch"],
         "erase" => &["erase"],
-        "read_file" | "write_file" | "ckpt" => &["fs"],
+        "read_file" | "write_file" | "write_bytes" | "write_safetensors_i64" | "ckpt" => &["fs"],
         "cortex_ask" => &["cortex"],
         "inspect" | "dissect" | "mach_strings" | "hunt" | "dyld_list" | "bin_diff"
         | "disasm_at" => &["dissect"],
@@ -1367,6 +1369,30 @@ impl Hk {
                 arity(2)?;
                 if args[0].ty != RTy::Str || args[1].ty != RTy::Str {
                     return diag("write_file(path: str, content: str) expected", l, c);
+                }
+                Ok(RTy::Unit)
+            }
+            "write_bytes" => {
+                arity(2)?;
+                if args[0].ty != RTy::Str
+                    || args[1].ty != RTy::Vec(Box::new(RTy::I64))
+                {
+                    return diag("write_bytes(path: str, bytes: [i64]) expected", l, c);
+                }
+                Ok(RTy::Unit)
+            }
+            "write_safetensors_i64" => {
+                arity(4)?;
+                if args[0].ty != RTy::Str
+                    || args[1].ty != RTy::Str
+                    || args[2].ty != RTy::Vec(Box::new(RTy::I64))
+                    || args[3].ty != RTy::Vec(Box::new(RTy::I64))
+                {
+                    return diag(
+                        "write_safetensors_i64(path: str, tensor: str, shape: [i64], data: [i64]) expected",
+                        l,
+                        c,
+                    );
                 }
                 Ok(RTy::Unit)
             }

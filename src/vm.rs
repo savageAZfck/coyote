@@ -3175,6 +3175,95 @@ impl Vm {
                 self.wit("fs:write", &format!("{path} ({}B)", content.len()));
                 Ok(Val::Unit)
             }
+            "write_bytes" => {
+                let path = self.stringify(&args[0]);
+                let mut bytes: Vec<u8> = Vec::new();
+                match &args[1] {
+                    Val::V(rc) => {
+                        for e in rc.borrow().iter() {
+                            match e {
+                                Val::I(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+                                _ => {
+                                    return Err(
+                                        "write_bytes: byte value out of range 0..255".into()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err("write_bytes: bytes must be [i64]".into()),
+                }
+                std::fs::write(&path, &bytes)
+                    .map_err(|e| format!("write_bytes({path}): {e}"))?;
+                self.wit("fs:write_bytes", &format!("{path} ({}B)", bytes.len()));
+                Ok(Val::Unit)
+            }
+            "write_safetensors_i64" => {
+                let path = self.stringify(&args[0]);
+                let name = self.stringify(&args[1]);
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err("write_safetensors_i64: invalid tensor name".into());
+                }
+                let int_list = |v: &Val, what: &str| -> Result<Vec<i64>, String> {
+                    match v {
+                        Val::V(rc) => {
+                            let mut out = Vec::new();
+                            for e in rc.borrow().iter() {
+                                match e {
+                                    Val::I(n) => out.push(*n),
+                                    _ => {
+                                        return Err(format!(
+                                            "write_safetensors_i64: {what} must be [i64]"
+                                        ))
+                                    }
+                                }
+                            }
+                            Ok(out)
+                        }
+                        _ => Err(format!("write_safetensors_i64: {what} must be [i64]")),
+                    }
+                };
+                let shape = int_list(&args[2], "shape")?;
+                let data = int_list(&args[3], "data")?;
+                if shape.is_empty() || shape.iter().any(|&d| d <= 0) {
+                    return Err(
+                        "write_safetensors_i64: shape dims must be positive".into()
+                    );
+                }
+                let prod: i128 = shape.iter().map(|&d| d as i128).product();
+                if prod != data.len() as i128 {
+                    return Err(format!(
+                        "write_safetensors_i64: shape product {prod} != data length {}",
+                        data.len()
+                    ));
+                }
+                let shape_json = shape
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let payload_len = data.len() * 8;
+                let json = format!(
+                    "{{\"__metadata__\":{{\"format\":\"safetensors\"}},\"{name}\":{{\"dtype\":\"I64\",\"shape\":[{shape_json}],\"data_offsets\":[0,{payload_len}]}}}}"
+                );
+                let mut buf: Vec<u8> = Vec::with_capacity(8 + json.len() + payload_len);
+                buf.extend_from_slice(&(json.len() as u64).to_le_bytes());
+                buf.extend_from_slice(json.as_bytes());
+                for v in &data {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                std::fs::write(&path, &buf)
+                    .map_err(|e| format!("write_safetensors_i64({path}): {e}"))?;
+                self.wit(
+                    "fs:safetensors",
+                    &format!("{path} tensor={name} {}B", buf.len()),
+                );
+                Ok(Val::Unit)
+            }
             "cortex_ask" => {
                 let prompt = self.stringify(&args[0]);
                 let reply = ask_slicks_or_local(&prompt, &self.sha);
