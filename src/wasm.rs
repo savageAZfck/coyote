@@ -283,6 +283,9 @@ impl<'a> FnGen<'a> {
             HE::Global(_) => {
                 return Err("wasm cage target does not support ANE/global tensors".into())
             }
+            HE::Transpose(_) => {
+                return Err("wasm cage target does not support tensor transpose".into())
+            }
             HE::Un(op, a) => {
                 self.expr(a)?;
                 match (op, &e.ty) {
