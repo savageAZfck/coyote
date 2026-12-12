@@ -77,6 +77,7 @@ pub const NATIVE_NAMES: &[&str] = &[
     "rope_cos",      // (i64 pos, i64 const d) -> f16[d]
     "rope_sin",      // (i64 pos, i64 const d) -> f16[d]
     "zeros",         // (i64 const n) -> f16[n]
+    "zeros_i64",     // (i64 const n) -> i64[n] — host constructor for i64 tensor args
     "self_token",    // () -> token — witnessed identity (id, epoch)
     "witness",       // (str tag, any val) -> unit — hash-chained log entry
     "die",           // () -> unit — halt the organism with attestation
@@ -1225,6 +1226,23 @@ impl Hk {
                 };
                 Ok(RTy::Tensor(CTy {
                     dt: DType::F16,
+                    dims: vec![n],
+                }))
+            }
+            "zeros_i64" => {
+                arity(1)?;
+                let n = match &pos[0].v {
+                    Expr::Int(n) => *n,
+                    _ => {
+                        return diag(
+                            "zeros_i64's size must be a literal — tensor shapes are static",
+                            pos[0].line,
+                            pos[0].col,
+                        )
+                    }
+                };
+                Ok(RTy::Tensor(CTy {
+                    dt: DType::I64,
                     dims: vec![n],
                 }))
             }

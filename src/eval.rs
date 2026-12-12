@@ -46,6 +46,51 @@ impl Val {
     }
 }
 
+/// Exact-integer lane domain for i64 tensor evaluation: the reference
+/// evaluator stores lanes as f32, so integer values are exact only
+/// below 2^24. Anything outside fails closed instead of rounding.
+fn lanes_to_ints(v: &[f32]) -> CResult<Vec<i64>> {
+    let mut out = Vec::with_capacity(v.len());
+    for &x in v {
+        if !x.is_finite() || x.fract() != 0.0 || x.abs() > 16777216.0 {
+            return diag(
+                "i64 tensor lane outside the exact-integer domain (|v| <= 2^24 and integral required)",
+                0,
+                0,
+            );
+        }
+        out.push(x as i64);
+    }
+    Ok(out)
+}
+
+fn ints_to_lanes(v: &[i64]) -> CResult<Vec<f32>> {
+    let mut out = Vec::with_capacity(v.len());
+    for &x in v {
+        if x.abs() > 16777216 {
+            return diag(
+                "i64 tensor result outside the exact-integer domain (|v| <= 2^24 required)",
+                0,
+                0,
+            );
+        }
+        out.push(x as f32);
+    }
+    Ok(out)
+}
+
+/// Transpose a flat [cols, rows] storage buffer into declared
+/// [rows, cols] row-major order (param storage is [N, K]).
+fn transp_storage<T: Copy>(flat: &[T], rows: usize, cols: usize) -> Vec<T> {
+    let mut out = vec![flat[0]; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[r * cols + c] = flat[c * rows + r];
+        }
+    }
+    out
+}
+
 /// f16-quantized weights — identical bytes to the emitted blobs.
 fn qw(name: &str, dims: &[usize]) -> Vec<f32> {
     init_weight_dims(name, dims)
@@ -201,6 +246,9 @@ impl<'a> Evaluator<'a> {
             })?;
         let v = if t.ty.dt == DType::Q4 {
             q4_quantize(&v)
+        } else if t.ty.dt == DType::I64 {
+            // Integer params evaluate exactly — no f16 round-trip.
+            v
         } else {
             v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
         };
@@ -251,7 +299,71 @@ impl<'a> Evaluator<'a> {
                 let n = e.ty.numel().max(1) as usize;
                 match op {
                     BinOp::MatMul => {
-                        let x = self.expr(a)?.vec(a.ty.numel() as usize);
+                        if e.ty.dt == crate::ast::DType::I64 {
+                            // Exact integer contraction (checked i64 sums).
+                            // Param operands arrive in [N, K] storage —
+                            // transpose them to declared order first.
+                            let mut xv = lanes_to_ints(&self.expr(a)?.vec(a.ty.numel() as usize))?;
+                            if let TExpr::Ident(s) = &a.e {
+                                if self.is_param(s).is_some() && a.ty.dims.len() == 2 {
+                                    xv = transp_storage(
+                                        &xv,
+                                        a.ty.dims[0] as usize,
+                                        a.ty.dims[1] as usize,
+                                    );
+                                }
+                            }
+                            let mut yv = lanes_to_ints(&self.expr(b)?.vec(b.ty.numel() as usize))?;
+                            if let TExpr::Ident(s) = &b.e {
+                                if self.is_param(s).is_some() && b.ty.dims.len() == 2 {
+                                    yv = transp_storage(
+                                        &yv,
+                                        b.ty.dims[0] as usize,
+                                        b.ty.dims[1] as usize,
+                                    );
+                                }
+                            }
+                            let (m, kdim) = if a.ty.dims.len() == 1 {
+                                (1usize, a.ty.dims[0] as usize)
+                            } else {
+                                (a.ty.dims[0] as usize, a.ty.dims[1] as usize)
+                            };
+                            let n2 = b.ty.dims[1] as usize;
+                            let mut out: Vec<i64> = Vec::with_capacity(m * n2);
+                            for i in 0..m {
+                                for j in 0..n2 {
+                                    let mut acc: i64 = 0;
+                                    for k in 0..kdim {
+                                        let term = xv[i * kdim + k]
+                                            .checked_mul(yv[k * n2 + j])
+                                            .ok_or_else(|| Diag {
+                                                msg: "i64 matmul overflow".into(),
+                                                line: 0,
+                                                col: 0,
+                                            })?;
+                                        acc = acc.checked_add(term).ok_or_else(|| Diag {
+                                            msg: "i64 matmul overflow".into(),
+                                            line: 0,
+                                            col: 0,
+                                        })?;
+                                    }
+                                    out.push(acc);
+                                }
+                            }
+                            return Ok(Val::V(ints_to_lanes(&out)?));
+                        }
+                        let mut x = self.expr(a)?.vec(a.ty.numel() as usize);
+                        // A param lhs arrives in [N, K] storage; the
+                        // loops below index it in declared order.
+                        if let TExpr::Ident(s) = &a.e {
+                            if self.is_param(s).is_some() && a.ty.dims.len() == 2 {
+                                x = transp_storage(
+                                    &x,
+                                    a.ty.dims[0] as usize,
+                                    a.ty.dims[1] as usize,
+                                );
+                            }
+                        }
                         // state-field rhs: `s @ kv.v` contracts dim 0
                         // (scores→values), `q @ kv.k.T` contracts dim 1
                         // of the [T,D] storage (query→scores).
@@ -360,6 +472,63 @@ impl<'a> Evaluator<'a> {
                         Ok(Val::V(out))
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        if e.ty.dt == crate::ast::DType::I64 {
+                            // Exact integer lanes: checked i64 arithmetic,
+                            // floor division (arithmetic shift semantics
+                            // for power-of-two divisors), domain-guarded.
+                            // Param operands arrive in [N, K] storage —
+                            // transpose rank-2 ones to declared order.
+                            let mut x = lanes_to_ints(&self.expr(a)?.vec(n))?;
+                            if let TExpr::Ident(s) = &a.e {
+                                if self.is_param(s).is_some() && a.ty.dims.len() == 2 {
+                                    x = transp_storage(
+                                        &x,
+                                        a.ty.dims[0] as usize,
+                                        a.ty.dims[1] as usize,
+                                    );
+                                }
+                            }
+                            let mut y = lanes_to_ints(&self.expr(b)?.vec(n))?;
+                            if let TExpr::Ident(s) = &b.e {
+                                if self.is_param(s).is_some() && b.ty.dims.len() == 2 {
+                                    y = transp_storage(
+                                        &y,
+                                        b.ty.dims[0] as usize,
+                                        b.ty.dims[1] as usize,
+                                    );
+                                }
+                            }
+                            let mut out: Vec<i64> = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let (xi, yi) = (x[i], y[i]);
+                                let r = match op {
+                                    BinOp::Add => xi.checked_add(yi),
+                                    BinOp::Sub => xi.checked_sub(yi),
+                                    BinOp::Mul => xi.checked_mul(yi),
+                                    _ => {
+                                        if yi == 0 {
+                                            return diag(
+                                                "i64 tensor division by zero",
+                                                0,
+                                                0,
+                                            );
+                                        }
+                                        xi.checked_div_euclid(yi)
+                                    }
+                                };
+                                match r {
+                                    Some(v) => out.push(v),
+                                    None => {
+                                        return diag(
+                                            "i64 tensor arithmetic overflow",
+                                            0,
+                                            0,
+                                        )
+                                    }
+                                }
+                            }
+                            return Ok(Val::V(ints_to_lanes(&out)?));
+                        }
                         let x = self.expr(a)?.vec(n);
                         let y = self.expr(b)?.vec(n);
                         let f: fn(f32, f32) -> f32 = match op {
@@ -401,6 +570,25 @@ impl<'a> Evaluator<'a> {
                 }
                 let n = e.ty.numel().max(1) as usize;
                 match name.as_str() {
+                    "shl" | "shr" => {
+                        // Integer lane shifts (logical, amount masked to
+                        // 0..64 like the host natives). Exact-domain
+                        // guarded like other i64 lane arithmetic.
+                        let x = lanes_to_ints(&self.expr(&args[0])?.vec(n))?;
+                        let amt = lanes_to_ints(&self.expr(&args[1])?.vec(1))?[0];
+                        let s = (amt & 63) as u32;
+                        let out: Vec<i64> = x
+                            .iter()
+                            .map(|&v| {
+                                if name.as_str() == "shl" {
+                                    ((v as u64) << s) as i64
+                                } else {
+                                    ((v as u64) >> s) as i64
+                                }
+                            })
+                            .collect();
+                        Ok(Val::V(ints_to_lanes(&out)?))
+                    }
                     "relu" | "sigmoid" | "tanh" | "silu" | "softmax" | "gelu" => {
                         let x = self.expr(&args[0])?.vec(n);
                         let out: Vec<f32> = match name.as_str() {

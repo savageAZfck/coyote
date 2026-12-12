@@ -906,9 +906,13 @@ impl Vm {
                     )
                     .map_err(|e| e.to_string())?;
                     // file sources arrive f32 — round through f16 like
-                    // the emitted blobs (parity is vs silicon).
-                    for v in data.iter_mut() {
-                        *v = half::f16::from_f32(*v).to_f32();
+                    // the emitted blobs (parity is vs silicon). I64
+                    // params stay exact: they are integer tensors whose
+                    // values the f16 round-trip would corrupt.
+                    if ty.dt != DType::I64 {
+                        for v in data.iter_mut() {
+                            *v = half::f16::from_f32(*v).to_f32();
+                        }
                     }
                     // host storage is declared order: for rank-2 params
                     // the resolved [N,K] buffer transposes back.
@@ -1004,8 +1008,10 @@ impl Vm {
         let mut data =
             crate::weights::resolve(&name, Some(&expect), src.as_deref(), init_weight_dims)
                 .map_err(|e| e.to_string())?;
-        for v in data.iter_mut() {
-            *v = half::f16::from_f32(*v).to_f32();
+        if ty.dt != DType::I64 {
+            for v in data.iter_mut() {
+                *v = half::f16::from_f32(*v).to_f32();
+            }
         }
         if ty.dims.len() == 2 {
             let (n, k) = (expect[0], expect[1]);
@@ -2896,6 +2902,17 @@ impl Vm {
                 ));
                 Ok(Val::T(self.tensors.len() as u32 - 1))
             }
+            "zeros_i64" => {
+                let n = args[0].as_i().unwrap_or(0) as usize;
+                self.tensors.push((
+                    CTy {
+                        dt: DType::I64,
+                        dims: vec![n as i64],
+                    },
+                    vec![0.0; n],
+                ));
+                Ok(Val::T(self.tensors.len() as u32 - 1))
+            }
             "self_token" => {
                 let id =
                     u64::from_le_bytes(self.sha.as_bytes()[..8].try_into().unwrap_or([0u8; 8]));
@@ -3416,6 +3433,7 @@ impl Vm {
                 DType::F32 => 1,
                 DType::I32 => 2,
                 DType::Q4 => 3,
+                DType::I64 => 4,
             });
             out.extend_from_slice(&(ty.dims.len() as u32).to_le_bytes());
             for d in &ty.dims {
@@ -3504,6 +3522,7 @@ impl Vm {
                 0 => DType::F16,
                 1 => DType::F32,
                 2 => DType::I32,
+                4 => DType::I64,
                 _ => DType::Q4,
             };
             let rank = u32::from_le_bytes(take(&buf, &mut pos, 4)?.try_into().unwrap());

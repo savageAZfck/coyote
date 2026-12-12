@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{AssignOp, Decl, Expr, Fn, HFn, HTy, Index, Program, Sp, Stmt, Target};
+use crate::ast::{
+    AssignOp, BinOp, Decl, DType, Expr, Fn, HFn, HTy, Index, Program, Sp, Stmt, Target, UnOp,
+};
 use crate::{diag, CResult};
 
 /// reversible update ops — each is bijective in the LHS for fixed RHS.
@@ -38,8 +40,143 @@ enum Bind {
     Var,
 }
 
+/// --- i64 tensor rung: statically lowerable expression class -------------
+///
+/// `rev fn`s over static-shape i64 tensors lower elementwise to gates
+/// (see coyote-apple's i64 tensor pass). The class is deliberately
+/// narrow so bijectivity — and zero garbage — stay statically
+/// provable: elementwise add/sub/and/or, multiplication/division only
+/// by constants (int literals or frozen params), matmul only by a
+/// frozen param matrix, shifts by constants. Indexed stores remain
+/// banned by the general v1 discipline above.
+fn i64_const_side(e: &Expr, params: &HashSet<String>) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Ident(n) => params.contains(n.as_str()),
+        _ => false,
+    }
+}
+
+fn i64_expr_ok(e: &Sp<Expr>, params: &HashSet<String>) -> CResult<()> {
+    let (l, c) = (e.line, e.col);
+    match &e.v {
+        Expr::Ident(_) | Expr::Int(_) => Ok(()),
+        Expr::Unary(UnOp::Neg, a) => i64_expr_ok(a, params),
+        Expr::Bin(op, a, b) => match op {
+            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or => {
+                i64_expr_ok(a, params)?;
+                i64_expr_ok(b, params)
+            }
+            BinOp::Mul => {
+                if !i64_const_side(&a.v, params) && !i64_const_side(&b.v, params) {
+                    return diag(
+                        "i64 tensor rung: `*` needs a constant operand (literal or frozen param) — tensor×tensor multiplication is outside the lowering class",
+                        l,
+                        c,
+                    );
+                }
+                i64_expr_ok(a, params)?;
+                i64_expr_ok(b, params)
+            }
+            BinOp::Div => {
+                if !i64_const_side(&b.v, params) {
+                    return diag(
+                        "i64 tensor rung: `/` needs a constant divisor (power-of-two at lowering)",
+                        l,
+                        c,
+                    );
+                }
+                i64_expr_ok(a, params)?;
+                i64_expr_ok(b, params)
+            }
+            BinOp::MatMul => {
+                match &a.v {
+                    Expr::Ident(n) if params.contains(n.as_str()) => {}
+                    _ => {
+                        return diag(
+                            "i64 tensor rung: matmul lhs must be a frozen param matrix",
+                            l,
+                            c,
+                        )
+                    }
+                }
+                i64_expr_ok(b, params)
+            }
+            other => diag(
+                format!("i64 tensor rung: operator {other:?} is outside the lowering class"),
+                l,
+                c,
+            ),
+        },
+        Expr::Call(name, args, named) => {
+            if (name.as_str() == "shl" || name.as_str() == "shr")
+                && args.len() == 2
+                && named.is_empty()
+            {
+                if !i64_const_side(&args[1].v, params) {
+                    return diag(
+                        format!("i64 tensor rung: `{name}` amount must be a constant"),
+                        l,
+                        c,
+                    );
+                }
+                i64_expr_ok(&args[0], params)?;
+                i64_expr_ok(&args[1], params)
+            } else {
+                diag(
+                    format!("i64 tensor rung: call `{name}` is outside the lowering class"),
+                    l,
+                    c,
+                )
+            }
+        }
+        Expr::Index(_, _) => diag(
+            "i64 tensor rung: indexing is outside the lowering class — use matmul by a frozen param instead (stores and gathers stay banned)",
+            l,
+            c,
+        ),
+        other => diag(
+            format!("i64 tensor rung: {other:?} is outside the lowering class"),
+            l,
+            c,
+        ),
+    }
+}
+
+fn i64_stmts_ok(stmts: &[Sp<Stmt>], params: &HashSet<String>) -> CResult<()> {
+    for s in stmts {
+        match &s.v {
+            Stmt::Let { expr, .. } => i64_expr_ok(expr, params)?,
+            Stmt::Assign { expr, .. } => i64_expr_ok(expr, params)?,
+            Stmt::RevIf {
+                test,
+                assertion,
+                then,
+                els,
+            } => {
+                i64_expr_ok(test, params)?;
+                i64_expr_ok(assertion, params)?;
+                i64_stmts_ok(then, params)?;
+                i64_stmts_ok(els, params)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// entry point — called from `typeck::check_all` before lowering.
 pub fn check(p: &Program) -> CResult<()> {
+    // frozen param names — the i64 tensor class folds matmul matrices
+    // and const operands from exactly this set.
+    let params: HashSet<String> = p
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Param { name, .. } => Some(name.v.clone()),
+            _ => None,
+        })
+        .collect();
     // fn table: name → (target, arity) for `uncall`/`inv` resolution.
     let mut fns: HashMap<&str, (Target, usize)> = HashMap::new();
     for d in &p.decls {
@@ -84,7 +221,7 @@ pub fn check(p: &Program) -> CResult<()> {
                     }
                     continue;
                 }
-                check_fn(&f.v, &fns)?;
+                check_fn(&f.v, &fns, &params)?;
             }
             Decl::HostFn(f) => {
                 if f.v.rev {
@@ -142,7 +279,18 @@ fn fn_pos(f: &Fn) -> (usize, usize) {
     }
 }
 
-fn check_fn(f: &Fn, fns: &HashMap<&str, (Target, usize)>) -> CResult<()> {
+fn check_fn(
+    f: &Fn,
+    fns: &HashMap<&str, (Target, usize)>,
+    params: &HashSet<String>,
+) -> CResult<()> {
+    // i64 tensor rung: bodies must stay inside the statically
+    // lowerable expression class (see i64_expr_ok).
+    if let Some((_, sty)) = f.args.first() {
+        if sty.v.dt == DType::I64 && sty.v.dt_var.is_none() {
+            i64_stmts_ok(&f.body, params)?;
+        }
+    }
     // ---------- v1 signature discipline ----------
     // `rev fn f(state: T, ctx...) -> T` — first arg is the bijective
     // state thread, remaining args are context (keys/nonces) passed

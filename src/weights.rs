@@ -255,6 +255,23 @@ impl SafeTensors {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect(),
+            "I32" => raw
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32)
+                .collect(),
+            "I64" => {
+                let mut out: Vec<f32> = Vec::with_capacity(raw.len() / 8);
+                for c in raw.chunks_exact(8) {
+                    let v = i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    if v.abs() > 16777216 {
+                        return Err(format!(
+                            "safetensors {name}: I64 value {v} outside the exact-integer domain"
+                        ));
+                    }
+                    out.push(v as f32);
+                }
+                out
+            }
             other => return Err(format!("safetensors {name}: dtype {other} unsupported")),
         })
     }

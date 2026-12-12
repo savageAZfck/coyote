@@ -24,6 +24,7 @@ pub enum DType {
     F16,
     F32,
     I32,
+    I64,
     Q4,
 }
 
@@ -33,6 +34,7 @@ impl DType {
             "f16" => Self::F16,
             "f32" => Self::F32,
             "i32" => Self::I32,
+            "i64" => Self::I64,
             "q4" => Self::Q4,
             _ => return None,
         })
@@ -42,6 +44,7 @@ impl DType {
             Self::F16 => "fp16",
             Self::F32 => "fp32",
             Self::I32 => "int32",
+            Self::I64 => "int64",
             Self::Q4 => "int8",
         }
     }

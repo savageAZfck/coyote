@@ -85,6 +85,7 @@ pub fn emit_program(
         DType::F16 => "f16",
         DType::F32 => "f32",
         DType::I32 => "i32",
+        DType::I64 => "i64",
         DType::Q4 => "q4",
     };
     let dims_s = |t: &CTy| {

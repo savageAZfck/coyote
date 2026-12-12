@@ -265,7 +265,7 @@ fn unify(dims: &mut Dims, decl: &Ty, act: &CTy, l: usize, c: usize) -> CResult<(
 }
 
 fn is_numeric(dt: DType) -> bool {
-    matches!(dt, DType::F16 | DType::F32 | DType::I32 | DType::Q4)
+    matches!(dt, DType::F16 | DType::F32 | DType::I32 | DType::I64 | DType::Q4)
 }
 
 impl Ck {
@@ -704,6 +704,20 @@ impl Ck {
         match name {
             // v1/M2 lowerable set — the invariant is "everything that
             // typechecks lowers", so the admitted set IS the backend set.
+            "shl" | "shr" => {
+                arity(2)?;
+                if !matches!(args[0].ty.dt, DType::I32 | DType::I64) {
+                    return diag(
+                        format!("{name} expects an integer tensor or scalar"),
+                        l,
+                        c,
+                    );
+                }
+                if !args[1].ty.dims.is_empty() {
+                    return diag(format!("{name} amount must be a scalar"), l, c);
+                }
+                Ok(args[0].ty.clone())
+            }
             "relu" | "sigmoid" | "tanh" | "silu" | "softmax" | "gelu" => {
                 arity(1)?;
                 if args[0].ty.dims.is_empty() {
