@@ -116,7 +116,33 @@ impl P {
             }
             Tok::Det => HTy::Det(Box::new(self.hty()?.v)),
             Tok::Ident(s) => match s.as_str() {
-                "i64" => HTy::I64,
+                "i64" => {
+                    if self.peek() == &Tok::LBracket {
+                        let mut dims = Vec::new();
+                        self.bump();
+                        loop {
+                            let (dl, dc) = self.at();
+                            let d = match self.bump() {
+                                Tok::Int(n) => Dim::Lit(n),
+                                Tok::Ident(dn) => Dim::Name(dn),
+                                t => return diag(format!("expected dim, found {t:?}"), dl, dc),
+                            };
+                            dims.push(d);
+                            if self.eat(&Tok::Comma) {
+                                continue;
+                            }
+                            break;
+                        }
+                        self.expect(&Tok::RBracket)?;
+                        HTy::Tensor(Ty {
+                            dt: DType::I64,
+                            dt_var: None,
+                            dims,
+                        })
+                    } else {
+                        HTy::I64
+                    }
+                }
                 "f64" => HTy::F64,
                 "bool" => HTy::Bool,
                 "str" => HTy::Str,

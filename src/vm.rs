@@ -62,6 +62,10 @@ enum Op {
     TensorGet,
     TensorRow,
     TensorSet,
+    TensorBin(BinOp),
+    TensorXor,
+    TensorMatMul,
+    TensorTranspose,
     StructNew(u32),
     FieldGet(u32),
     FieldSet(u32),
@@ -457,6 +461,19 @@ impl Bc {
                     _ => return Err("compile: bad unary".into()),
                 };
             }
+            HE::Transpose(inner) => {
+                self.expr(inner)?;
+                self.emit(Op::TensorTranspose);
+            }
+            HE::Bin(op, a, b) if matches!(e.ty, RTy::Tensor(_)) => {
+                self.expr(a)?;
+                self.expr(b)?;
+                if *op == BinOp::MatMul {
+                    self.emit(Op::TensorMatMul);
+                } else {
+                    self.emit(Op::TensorBin(*op));
+                }
+            }
             HE::Bin(op, a, b) => match op {
                 BinOp::And => {
                     self.expr(a)?;
@@ -613,6 +630,11 @@ impl Bc {
                             (AssignOp::Div, RTy::I64) => Op::DivI,
                             (AssignOp::Div, RTy::F64) => Op::DivF,
                             (AssignOp::Xor, RTy::I64) => Op::XorI,
+                            (AssignOp::Add, RTy::Tensor(_)) => Op::TensorBin(BinOp::Add),
+                            (AssignOp::Sub, RTy::Tensor(_)) => Op::TensorBin(BinOp::Sub),
+                            (AssignOp::Mul, RTy::Tensor(_)) => Op::TensorBin(BinOp::Mul),
+                            (AssignOp::Div, RTy::Tensor(_)) => Op::TensorBin(BinOp::Div),
+                            (AssignOp::Xor, RTy::Tensor(_)) => Op::TensorXor,
                             _ => return Err("compile: bad assign op".into()),
                         };
                         self.emit(aop);
@@ -1804,22 +1826,166 @@ impl Vm {
         });
         self.run()?;
         let ret = self.result.clone().unwrap_or(Val::Unit);
-        match ret {
-            Val::T(h) if (h as usize) >= self.base_tensors => {
-                let kept = self.tensors[h as usize].clone();
-                self.tensors.truncate(self.base_tensors);
-                self.tensors.push(kept);
-                Ok(Val::T(self.base_tensors as u32))
-            }
-            Val::T(_) => {
-                self.tensors.truncate(self.base_tensors);
-                Ok(ret)
-            }
-            other => {
-                self.tensors.truncate(self.base_tensors);
-                Ok(other)
+        // Rehome tensor handles reachable from the return value:
+        // truncate-to-base would otherwise strand handles embedded in
+        // returned structs/enums (e.g. tensor-field state structs).
+        fn collect_handles(v: &Val, base: usize, out: &mut Vec<u32>) {
+            match v {
+                Val::T(h) => {
+                    if (*h as usize) >= base && !out.contains(h) {
+                        out.push(*h);
+                    }
+                }
+                Val::St(_, fields) => {
+                    for f in fields.borrow().iter() {
+                        collect_handles(f, base, out);
+                    }
+                }
+                Val::En(_, _, fields) => {
+                    for f in fields.iter() {
+                        collect_handles(f, base, out);
+                    }
+                }
+                Val::V(items) => {
+                    for it in items.borrow().iter() {
+                        collect_handles(it, base, out);
+                    }
+                }
+                Val::M(map) => {
+                    for (k, val) in map.borrow().iter() {
+                        collect_handles(k, base, out);
+                        collect_handles(val, base, out);
+                    }
+                }
+                _ => {}
             }
         }
+        fn rewrite_handles(v: &Val, remap: &std::collections::HashMap<u32, u32>) -> Val {
+            match v {
+                Val::T(h) => match remap.get(h) {
+                    Some(&nh) => Val::T(nh),
+                    None => v.clone(),
+                },
+                Val::St(si, fields) => Val::St(
+                    *si,
+                    std::rc::Rc::new(std::cell::RefCell::new(
+                        fields
+                            .borrow()
+                            .iter()
+                            .map(|f| rewrite_handles(f, remap))
+                            .collect(),
+                    )),
+                ),
+                Val::En(a, b, fields) => {
+                    Val::En(*a, *b, std::rc::Rc::new(fields.iter().map(|f| rewrite_handles(f, remap)).collect()))
+                }
+                Val::V(items) => Val::V(std::rc::Rc::new(std::cell::RefCell::new(
+                    items.borrow().iter().map(|f| rewrite_handles(f, remap)).collect(),
+                ))),
+                Val::M(map) => Val::M(std::rc::Rc::new(std::cell::RefCell::new(
+                    map.borrow()
+                        .iter()
+                        .map(|(k, val)| (rewrite_handles(k, remap), rewrite_handles(val, remap)))
+                        .collect(),
+                ))),
+                other => other.clone(),
+            }
+        }
+        let mut handles: Vec<u32> = Vec::new();
+        collect_handles(&ret, self.base_tensors, &mut handles);
+        let clones: Vec<(CTy, Vec<f32>)> = handles
+            .iter()
+            .map(|h| self.tensors[*h as usize].clone())
+            .collect();
+        self.tensors.truncate(self.base_tensors);
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for (old, entry) in handles.iter().zip(clones) {
+            self.tensors.push(entry);
+            remap.insert(*old, (self.tensors.len() - 1) as u32);
+        }
+        Ok(rewrite_handles(&ret, &remap))
+    }
+
+    /// Allocate a tensor of explicit dtype in the VM store.
+    pub fn alloc_tensor_dt(&mut self, ty: CTy, data: Vec<f32>) -> Val {
+        self.tensors.push((ty, data));
+        Val::T(self.tensors.len() as u32 - 1)
+    }
+
+    /// Declared type of a tensor handle.
+    pub fn tensor_ty(&self, h: u32) -> Option<&CTy> {
+        self.tensors.get(h as usize).map(|(t, _)| t)
+    }
+
+    /// Lane vector for a tensor/scalar operand, broadcast to n.
+    fn tensor_lanes(&self, v: &Val, n: usize) -> Result<Vec<f32>, String> {
+        match v {
+            Val::T(h) => {
+                let d = &self.tensors[*h as usize].1;
+                if d.len() != n {
+                    return Err(format!(
+                        "tensor operand has {} lanes, expected {n}",
+                        d.len()
+                    ));
+                }
+                Ok(d.clone())
+            }
+            Val::I(i) => Ok(vec![*i as f32; n]),
+            Val::F(f) => Ok(vec![*f as f32; n]),
+            other => Err(format!("tensor operand expected, found {}", self.kind(other))),
+        }
+    }
+
+    /// Exact integer lanes for an i64 tensor/scalar operand, with the
+    /// same fail-closed domain guard as the reference evaluator.
+    fn tensor_ints(&self, v: &Val, n: usize) -> Result<Vec<i64>, String> {
+        match v {
+            Val::T(h) => {
+                let d = &self.tensors[*h as usize].1;
+                if d.len() != n {
+                    return Err(format!(
+                        "tensor operand has {} lanes, expected {n}",
+                        d.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(n);
+                for &x in d.iter() {
+                    if !x.is_finite() || x.fract() != 0.0 || x.abs() > 16777216.0 {
+                        return Err(
+                            "i64 tensor lane outside the exact-integer domain"
+                                .into(),
+                        );
+                    }
+                    out.push(x as i64);
+                }
+                Ok(out)
+            }
+            Val::I(i) => Ok(vec![*i; n]),
+            Val::F(f) => {
+                if !f.is_finite() || f.fract() != 0.0 || f.abs() > 16777216.0 {
+                    return Err("i64 tensor lane outside the exact-integer domain".into());
+                }
+                Ok(vec![*f as i64; n])
+            }
+            other => Err(format!("tensor operand expected, found {}", self.kind(other))),
+        }
+    }
+
+    fn ints_to_tensor(
+        &mut self,
+        dt: DType,
+        dims: Vec<i64>,
+        vals: Vec<i64>,
+    ) -> Result<Val, String> {
+        let mut out: Vec<f32> = Vec::with_capacity(vals.len());
+        for &x in &vals {
+            if x.abs() > 16777216 {
+                return Err("i64 tensor result outside the exact-integer domain".into());
+            }
+            out.push(x as f32);
+        }
+        self.tensors.push((CTy { dt, dims }, out));
+        Ok(Val::T(self.tensors.len() as u32 - 1))
     }
 
     /// kick off `main` and run to completion (or die).
@@ -2088,7 +2254,11 @@ impl Vm {
                         .get(i)
                         .copied()
                         .ok_or_else(|| format!("tensor index {i} out of bounds"))?;
-                    self.stack.push(Val::F(v as f64));
+                    if self.tensors[t].0.dt == DType::I64 {
+                        self.stack.push(Val::I(v as i64));
+                    } else {
+                        self.stack.push(Val::F(v as f64));
+                    }
                 }
                 Op::TensorRow => {
                     let i = self.stack.pop().unwrap().as_i().unwrap_or(0) as usize;
@@ -2121,6 +2291,197 @@ impl Vm {
                         return Err(format!("tensor index {i} out of bounds ({})", d.len()));
                     }
                     d[i] = f;
+                }
+                Op::TensorBin(op) => {
+                    let rhs = self.stack.pop().unwrap();
+                    let lhs = self.stack.pop().unwrap();
+                    let (dims, dt, n) = match (&lhs, &rhs) {
+                        (Val::T(a), _) => {
+                            let t = &self.tensors[*a as usize];
+                            (t.0.dims.clone(), t.0.dt, t.1.len())
+                        }
+                        (_, Val::T(b)) => {
+                            let t = &self.tensors[*b as usize];
+                            (t.0.dims.clone(), t.0.dt, t.1.len())
+                        }
+                        _ => return Err("tensor binop needs a tensor operand".into()),
+                    };
+                    let out = if dt == DType::I64 {
+                        let x = self.tensor_ints(&lhs, n)?;
+                        let y = self.tensor_ints(&rhs, n)?;
+                        let mut o: Vec<i64> = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let r = match op {
+                                BinOp::Add => x[i].checked_add(y[i]),
+                                BinOp::Sub => x[i].checked_sub(y[i]),
+                                BinOp::Mul => x[i].checked_mul(y[i]),
+                                BinOp::Div => {
+                                    if y[i] == 0 {
+                                        return Err("i64 tensor division by zero".into());
+                                    }
+                                    x[i].checked_div_euclid(y[i])
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "tensor binop {op:?} is not supported"
+                                    ))
+                                }
+                            };
+                            match r {
+                                Some(v) => o.push(v),
+                                None => {
+                                    return Err("i64 tensor arithmetic overflow".into())
+                                }
+                            }
+                        }
+                        self.ints_to_tensor(dt, dims, o)?
+                    } else {
+                        let x = self.tensor_lanes(&lhs, n)?;
+                        let y = self.tensor_lanes(&rhs, n)?;
+                        let o: Vec<f32> = x
+                            .iter()
+                            .zip(&y)
+                            .map(|(&a, &b)| match op {
+                                BinOp::Add => a + b,
+                                BinOp::Sub => a - b,
+                                BinOp::Mul => a * b,
+                                BinOp::Div => a / b,
+                                _ => f32::NAN,
+                            })
+                            .collect();
+                        if matches!(op, BinOp::Mod) {
+                            return Err("tensor binop Mod is not supported".into());
+                        }
+                        self.tensors.push((CTy { dt, dims }, o));
+                        Val::T(self.tensors.len() as u32 - 1)
+                    };
+                    self.stack.push(out);
+                }
+                Op::TensorXor => {
+                    let rhs = self.stack.pop().unwrap();
+                    let lhs = self.stack.pop().unwrap();
+                    let (dims, dt, n) = match (&lhs, &rhs) {
+                        (Val::T(a), _) => {
+                            let t = &self.tensors[*a as usize];
+                            (t.0.dims.clone(), t.0.dt, t.1.len())
+                        }
+                        (_, Val::T(b)) => {
+                            let t = &self.tensors[*b as usize];
+                            (t.0.dims.clone(), t.0.dt, t.1.len())
+                        }
+                        _ => return Err("tensor xor needs a tensor operand".into()),
+                    };
+                    let out = if dt == DType::I64 {
+                        let x = self.tensor_ints(&lhs, n)?;
+                        let y = self.tensor_ints(&rhs, n)?;
+                        let o: Vec<i64> =
+                            x.iter().zip(&y).map(|(&a, &b)| (a as u64 ^ b as u64) as i64).collect();
+                        self.ints_to_tensor(dt, dims, o)?
+                    } else {
+                        let x = self.tensor_lanes(&lhs, n)?;
+                        let y = self.tensor_lanes(&rhs, n)?;
+                        let o: Vec<f32> = x
+                            .iter()
+                            .zip(&y)
+                            .map(|(&a, &b)| f32::from_bits(a.to_bits() ^ b.to_bits()))
+                            .collect();
+                        self.tensors.push((CTy { dt, dims }, o));
+                        Val::T(self.tensors.len() as u32 - 1)
+                    };
+                    self.stack.push(out);
+                }
+                Op::TensorMatMul => {
+                    let rhs = self.stack.pop().unwrap();
+                    let lhs = self.stack.pop().unwrap();
+                    let (ta, tb) = match (&lhs, &rhs) {
+                        (Val::T(a), Val::T(b)) => (*a as usize, *b as usize),
+                        _ => return Err("tensor matmul needs tensor operands".into()),
+                    };
+                    let (tya, da) = self.tensors[ta].clone();
+                    let (tyb, db) = self.tensors[tb].clone();
+                    let rank = tya.dims.len();
+                    if rank < 2 || tyb.dims.len() != rank {
+                        return Err("tensor matmul rank mismatch".into());
+                    }
+                    let batch_dims = &tya.dims[..rank - 2];
+                    if batch_dims != &tyb.dims[..rank - 2] {
+                        return Err("tensor matmul batch mismatch".into());
+                    }
+                    let (m, k, n2) = (
+                        tya.dims[rank - 2] as usize,
+                        tya.dims[rank - 1] as usize,
+                        tyb.dims[rank - 1] as usize,
+                    );
+                    if tyb.dims[rank - 2] as usize != k {
+                        return Err("tensor matmul inner dim mismatch".into());
+                    }
+                    let batch: usize = batch_dims.iter().copied().product::<i64>().max(1) as usize;
+                    let mut odims = tya.dims.clone();
+                    *odims.last_mut().unwrap() = tyb.dims[rank - 1];
+                    let out = if tya.dt == DType::I64 {
+                        let xv = self.tensor_ints(&lhs, batch * m * k)?;
+                        let yv = self.tensor_ints(&rhs, batch * k * n2)?;
+                        let mut o: Vec<i64> = Vec::with_capacity(batch * m * n2);
+                        for b in 0..batch {
+                            for i in 0..m {
+                                for j in 0..n2 {
+                                    let mut acc: i64 = 0;
+                                    for kk in 0..k {
+                                        let term = xv[(b * m + i) * k + kk]
+                                            .checked_mul(yv[(b * k + kk) * n2 + j])
+                                            .ok_or("i64 tensor matmul overflow")?;
+                                        acc = acc
+                                            .checked_add(term)
+                                            .ok_or("i64 tensor matmul overflow")?;
+                                    }
+                                    o.push(acc);
+                                }
+                            }
+                        }
+                        self.ints_to_tensor(tya.dt, odims, o)?
+                    } else {
+                        let mut o = vec![0f32; batch * m * n2];
+                        for b in 0..batch {
+                            for i in 0..m {
+                                for j in 0..n2 {
+                                    let mut acc = 0f32;
+                                    for kk in 0..k {
+                                        acc += da[(b * m + i) * k + kk] * db[(b * k + kk) * n2 + j];
+                                    }
+                                    o[(b * m + i) * n2 + j] = acc;
+                                }
+                            }
+                        }
+                        self.tensors.push((CTy { dt: tya.dt, dims: odims }, o));
+                        Val::T(self.tensors.len() as u32 - 1)
+                    };
+                    self.stack.push(out);
+                }
+                Op::TensorTranspose => {
+                    let v = self.stack.pop().unwrap();
+                    let t = match &v {
+                        Val::T(h) => *h as usize,
+                        _ => return Err("transpose needs a tensor operand".into()),
+                    };
+                    let (ty, data) = self.tensors[t].clone();
+                    if ty.dims.len() != 2 {
+                        return Err("transpose needs a rank-2 tensor".into());
+                    }
+                    let (r, c) = (ty.dims[0] as usize, ty.dims[1] as usize);
+                    let mut o = vec![0f32; r * c];
+                    for i in 0..r {
+                        for j in 0..c {
+                            o[j * r + i] = data[i * c + j];
+                        }
+                    }
+                    self.tensors.push((
+                        CTy {
+                            dt: ty.dt,
+                            dims: vec![ty.dims[1], ty.dims[0]],
+                        },
+                        o,
+                    ));
+                    self.stack.push(Val::T(self.tensors.len() as u32 - 1));
                 }
                 Op::StructNew(si) => {
                     let n = self.h.structs[si as usize].1.len();
@@ -3280,6 +3641,60 @@ impl Vm {
                     &format!("{path} tensor={name} {}B", buf.len()),
                 );
                 Ok(Val::Unit)
+            }
+            "read_safetensors_i64" => {
+                let path = self.stringify(&args[0]);
+                let name = self.stringify(&args[1]);
+                let st = crate::weights::SafeTensors::load(&path)
+                    .map_err(|e| format!("read_safetensors_i64({path}): {e}"))?;
+                let vals = st
+                    .i64s(&name)
+                    .map_err(|e| format!("read_safetensors_i64({path}): {e}"))?;
+                self.wit(
+                    "fs:read_safetensors",
+                    &format!("{path} tensor={name} {} elems", vals.len()),
+                );
+                Ok(Val::V(Rc::new(RefCell::new(
+                    vals.into_iter().map(Val::I).collect(),
+                ))))
+            }
+            "zeros_i64n" => {
+                let mut dims: Vec<i64> = Vec::new();
+                match &args[0] {
+                    Val::V(rc) => {
+                        for e in rc.borrow().iter() {
+                            match e {
+                                Val::I(n) if *n > 0 => dims.push(*n),
+                                _ => {
+                                    return Err(
+                                        "zeros_i64n: dims must be positive i64".into()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err("zeros_i64n: shape must be [i64]".into()),
+                }
+                if dims.is_empty() {
+                    return Err("zeros_i64n: shape must be non-empty".into());
+                }
+                let mut prod: usize = 1;
+                for &d in &dims {
+                    prod = prod
+                        .checked_mul(d as usize)
+                        .ok_or("zeros_i64n: shape product overflow")?;
+                    if prod > (1usize << 28) {
+                        return Err("zeros_i64n: tensor too large".into());
+                    }
+                }
+                self.tensors.push((
+                    CTy {
+                        dt: DType::I64,
+                        dims: dims.clone(),
+                    },
+                    vec![0.0; prod],
+                ));
+                Ok(Val::T(self.tensors.len() as u32 - 1))
             }
             "cortex_ask" => {
                 let prompt = self.stringify(&args[0]);

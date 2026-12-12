@@ -97,6 +97,8 @@ pub const NATIVE_NAMES: &[&str] = &[
     "write_file", // (str path, str content) -> unit (cap `fs`)
     "write_bytes", // (str path, [i64] bytes 0..255) -> unit — raw binary emission (cap `fs`)
     "write_safetensors_i64", // (str path, str tensor, [i64] shape, [i64] data) -> unit — I64 safetensors (cap `fs`)
+    "read_safetensors_i64", // (str path, str tensor) -> [i64] — exact host-side decode (cap `fs`)
+    "zeros_i64n", // ([i64] literal shape) -> i64[dims] tensor — ND zero tensor for i64 program args
     "cortex_ask", // (str prompt) -> str — SLICKS bridge (cap `cortex`, stoch)
     "sha256", // (str) -> str — hex sha-256, det (firing chain, dedupe fingerprints)
     "parse_num", // (str) -> f64 — NaN on non-numeric, det (threshold triggers)
@@ -132,7 +134,8 @@ pub fn native_caps(name: &str) -> &'static [&'static str] {
     match name {
         "propose_patch" => &["patch"],
         "erase" => &["erase"],
-        "read_file" | "write_file" | "write_bytes" | "write_safetensors_i64" | "ckpt" => &["fs"],
+        "read_file" | "write_file" | "write_bytes" | "write_safetensors_i64"
+        | "read_safetensors_i64" | "ckpt" => &["fs"],
         "cortex_ask" => &["cortex"],
         "inspect" | "dissect" | "mach_strings" | "hunt" | "dyld_list" | "bin_diff"
         | "disasm_at" => &["dissect"],
@@ -163,6 +166,7 @@ pub enum HE {
     Global(u32),
     Un(UnOp, Box<HT>),
     Bin(BinOp, Box<HT>, Box<HT>),
+    Transpose(Box<HT>),
     Call(u32, Vec<HT>),
     /// call to an `extern` FFI function bound from Rust or Swift.
     CallExt(u32, Vec<HT>),
@@ -644,6 +648,13 @@ impl Hk {
                         (RTy::I64, RTy::I64) => RTy::I64,
                         (RTy::F64, RTy::F64) => RTy::F64,
                         (RTy::Str, RTy::Str) => RTy::Str,
+                        (RTy::Tensor(ta), RTy::Tensor(tb))
+                            if ta.dims == tb.dims && ta.dt == tb.dt =>
+                        {
+                            RTy::Tensor(ta.clone())
+                        }
+                        (RTy::Tensor(ta), RTy::I64 | RTy::F64) => RTy::Tensor(ta.clone()),
+                        (RTy::I64 | RTy::F64, RTy::Tensor(tb)) => RTy::Tensor(tb.clone()),
                         _ => {
                             return diag(
                                 format!(
@@ -659,6 +670,13 @@ impl Hk {
                     BinOp::Sub | BinOp::Mul | BinOp::Div => match (&a.ty, &b.ty) {
                         (RTy::I64, RTy::I64) => RTy::I64,
                         (RTy::F64, RTy::F64) => RTy::F64,
+                        (RTy::Tensor(ta), RTy::Tensor(tb))
+                            if ta.dims == tb.dims && ta.dt == tb.dt =>
+                        {
+                            RTy::Tensor(ta.clone())
+                        }
+                        (RTy::Tensor(ta), RTy::I64 | RTy::F64) => RTy::Tensor(ta.clone()),
+                        (RTy::I64 | RTy::F64, RTy::Tensor(tb)) => RTy::Tensor(tb.clone()),
                         _ => {
                             return diag(
                                 format!(
@@ -709,14 +727,60 @@ impl Hk {
                         (RTy::Bool, RTy::Bool) => RTy::Bool,
                         _ => return diag("&& and || need bool operands", l, c),
                     },
-                    BinOp::MatMul => return diag("@ is tensor-stratum — belongs in an `fn`", l, c),
+                    BinOp::MatMul => match (&a.ty, &b.ty) {
+                        (RTy::Tensor(ta), RTy::Tensor(tb))
+                            if ta.dims.len() >= 2
+                                && tb.dims.len() >= 2
+                                && ta.dt == tb.dt
+                                && ta.dims[..ta.dims.len() - 2] == tb.dims[..tb.dims.len() - 2]
+                                && ta.dims[ta.dims.len() - 1] == tb.dims[tb.dims.len() - 2] =>
+                        {
+                            let mut dims = ta.dims.clone();
+                            *dims.last_mut().unwrap() = *tb.dims.last().unwrap();
+                            RTy::Tensor(CTy {
+                                dt: ta.dt,
+                                dims,
+                            })
+                        }
+                        _ => {
+                            return diag(
+                                format!(
+                                    "@ needs matching-dtype tensors with contracting inner dims, found {} and {}",
+                                    self.show(&a.ty),
+                                    self.show(&b.ty)
+                                ),
+                                l,
+                                c,
+                            )
+                        }
+                    },
                 };
                 Ok(HT {
                     e: HE::Bin(*op, Box::new(a), Box::new(b)),
                     ty,
                 })
             }
-            Expr::Transpose(_) => diag(".T is tensor-stratum — belongs in an `fn`", l, c),
+            Expr::Transpose(inner) => {
+                let inner = self.expr(inner, env, loops)?;
+                let in_ty = inner.ty.clone();
+                match &in_ty {
+                    RTy::Tensor(t) if t.dims.len() == 2 => Ok(HT {
+                        e: HE::Transpose(Box::new(inner)),
+                        ty: RTy::Tensor(CTy {
+                            dt: t.dt,
+                            dims: vec![t.dims[1], t.dims[0]],
+                        }),
+                    }),
+                    _ => diag(
+                        format!(
+                            ".T needs a rank-2 tensor, found {}",
+                            self.show(&inner.ty)
+                        ),
+                        l,
+                        c,
+                    ),
+                }
+            }
             Expr::Call(name, pos, named) => {
                 if !named.is_empty() {
                     return diag("host calls are positional — no named args", l, c);
@@ -1414,6 +1478,56 @@ impl Hk {
                 }
                 Ok(RTy::Unit)
             }
+            "read_safetensors_i64" => {
+                arity(2)?;
+                if args[0].ty != RTy::Str || args[1].ty != RTy::Str {
+                    return diag(
+                        "read_safetensors_i64(path: str, tensor: str) expected",
+                        l,
+                        c,
+                    );
+                }
+                Ok(RTy::Vec(Box::new(RTy::I64)))
+            }
+            "zeros_i64n" => {
+                arity(1)?;
+                let dims: Vec<i64> = match &pos[0].v {
+                    Expr::VecLit(items) => {
+                        let mut ds = Vec::new();
+                        for it in items {
+                            match &it.v {
+                                Expr::Int(n) if *n > 0 => ds.push(*n),
+                                _ => {
+                                    return diag(
+                                        "zeros_i64n shape must be a literal [i64] list of positive dims",
+                                        l,
+                                        c,
+                                    )
+                                }
+                            }
+                        }
+                        if ds.is_empty() {
+                            return diag(
+                                "zeros_i64n shape must be a literal [i64] list of positive dims",
+                                l,
+                                c,
+                            );
+                        }
+                        ds
+                    }
+                    _ => {
+                        return diag(
+                            "zeros_i64n shape must be a literal [i64] list of positive dims",
+                            l,
+                            c,
+                        )
+                    }
+                };
+                Ok(RTy::Tensor(CTy {
+                    dt: DType::I64,
+                    dims,
+                }))
+            }
             "inspect" | "dissect" => {
                 arity(1)?;
                 if args[0].ty != RTy::Str {
@@ -1682,16 +1796,16 @@ impl Hk {
                 match op {
                     AssignOp::Set => {}
                     AssignOp::Add => match vty {
-                        RTy::I64 | RTy::F64 | RTy::Str => {}
-                        _ => return diag("+= needs i64/f64/str", l, c),
+                        RTy::I64 | RTy::F64 | RTy::Str | RTy::Tensor(_) => {}
+                        _ => return diag("+= needs i64/f64/str/tensor", l, c),
                     },
                     AssignOp::Xor => match vty {
-                        RTy::I64 => {}
-                        _ => return diag("^= needs i64", l, c),
+                        RTy::I64 | RTy::Tensor(_) => {}
+                        _ => return diag("^= needs i64/tensor", l, c),
                     },
                     _ => match vty {
-                        RTy::I64 | RTy::F64 => {}
-                        _ => return diag("compound assignment needs i64/f64", l, c),
+                        RTy::I64 | RTy::F64 | RTy::Tensor(_) => {}
+                        _ => return diag("compound assignment needs i64/f64/tensor", l, c),
                     },
                 }
                 Ok(HS::Assign {

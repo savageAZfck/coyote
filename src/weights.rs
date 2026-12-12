@@ -235,6 +235,23 @@ impl SafeTensors {
         self.index.get(name).map(|(a, b, _, _)| b - a)
     }
 
+    /// decode an I64 tensor exactly (host-side i64 lists — no f32 lane
+    /// conversion, so no exact-domain bound applies here).
+    pub fn i64s(&self, name: &str) -> Result<Vec<i64>, String> {
+        let (a, b, _, dt) = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("safetensors: missing {name}"))?;
+        if dt != "I64" {
+            return Err(format!("safetensors {name}: dtype {dt} is not I64"));
+        }
+        let raw = &self.buf[*a..*b];
+        Ok(raw
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect())
+    }
+
     /// decode the tensor to f32 (BF16/F16/F32 supported)
     pub fn f32s(&self, name: &str) -> Result<Vec<f32>, String> {
         let (a, b, _, dt) = self
