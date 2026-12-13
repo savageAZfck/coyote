@@ -741,7 +741,10 @@ impl Bc {
                 let iv = self.slot(var);
                 self.emit(Op::Store(iv));
                 self.expr(hi)?;
-                let hv = self.slot("__hi");
+                // Unique per-loop bound slot (like __match_ above): a shared
+                // "__hi" name lets a nested loop overwrite the outer loop's
+                // bound, running the outer body past its array end.
+                let hv = self.slot(&format!("__hi_{}", self.nslots));
                 self.emit(Op::Store(hv));
                 let l0 = self.here();
                 self.emit(Op::Load(iv));
