@@ -123,6 +123,27 @@ impl SafeTensors {
         self.index.get(name).map(|(_, _, s, _)| s.as_slice())
     }
 
+    /// per-row scales for an I8 tensor (`{name}.qscale`, F16, one per row)
+    fn qscales(&self, name: &str) -> Result<Vec<f32>, String> {
+        let qn = format!("{name}.qscale");
+        let (a, b, _, dt) = self
+            .index
+            .get(&qn)
+            .ok_or_else(|| format!("safetensors {name}: I8 without {qn}"))?;
+        let raw = &self.buf[*a..*b];
+        match dt.as_str() {
+            "F16" => Ok(raw
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()),
+            "F32" => Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            other => Err(format!("safetensors {qn}: dtype {other} unsupported")),
+        }
+    }
+
     /// decode a single row of a rank-2 tensor — an embedding gather
     /// without touching the rest of the file.
     pub fn f32s_slice(&self, name: &str, row: usize, width: usize) -> Result<Vec<f32>, String> {
@@ -139,6 +160,7 @@ impl SafeTensors {
         let esz = match dt.as_str() {
             "BF16" | "F16" => 2,
             "F32" => 4,
+            "I8" => 1,
             other => return Err(format!("safetensors {name}: dtype {other} unsupported")),
         };
         let off = a + row * cols * esz;
@@ -152,6 +174,10 @@ impl SafeTensors {
                 .chunks_exact(2)
                 .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
                 .collect(),
+            "I8" => {
+                let s = self.qscales(name)?[row];
+                raw.iter().map(|&c| c as i8 as f32 * s).collect()
+            }
             _ => raw
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -170,8 +196,15 @@ impl SafeTensors {
         let esz = match dt.as_str() {
             "BF16" | "F16" => 2,
             "F32" => 4,
+            "I8" => 1,
             other => return Err(format!("safetensors {name}: dtype {other} unsupported")),
         };
+        let scales: Option<Vec<f32>> = if dt == "I8" {
+            Some(self.qscales(name)?)
+        } else {
+            None
+        };
+        let row_len: usize = shape.iter().skip(1).product::<usize>().max(1);
         let nd = shape.len().max(ranges.len());
         let mut lo = vec![0usize; nd];
         let mut hi = vec![1usize; nd];
@@ -199,6 +232,10 @@ impl SafeTensors {
             match dt.as_str() {
                 "BF16" => f32::from_bits((u16::from_le_bytes([raw[0], raw[1]]) as u32) << 16),
                 "F16" => half::f16::from_le_bytes([raw[0], raw[1]]).to_f32(),
+                "I8" => {
+                    let s = scales.as_ref().unwrap();
+                    raw[0] as i8 as f32 * s[(flat / row_len).min(s.len() - 1)]
+                }
                 _ => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
             }
         };
@@ -276,6 +313,25 @@ impl SafeTensors {
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32)
                 .collect(),
+            "I8" => {
+                let (_, _, shape, _) = self
+                    .index
+                    .get(name)
+                    .ok_or_else(|| format!("safetensors: missing {name}"))?;
+                let rows = shape.first().copied().unwrap_or(1).max(1);
+                let cols = (shape.iter().product::<usize>() / rows).max(1);
+                let scales = self.qscales(name)?;
+                if scales.len() != rows {
+                    return Err(format!(
+                        "safetensors {name}: {rows} rows but {} scales",
+                        scales.len()
+                    ));
+                }
+                raw.iter()
+                    .enumerate()
+                    .map(|(i, &c)| c as i8 as f32 * scales[i / cols])
+                    .collect()
+            }
             "I64" => {
                 let mut out: Vec<f32> = Vec::with_capacity(raw.len() / 8);
                 for c in raw.chunks_exact(8) {
