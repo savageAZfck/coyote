@@ -1097,6 +1097,46 @@ fn hstmt(
             }
             Ok(())
         }
+        Stmt::For { var, lo, hi, body } => {
+            let (lo_n, hi_n) = match (&lo.v, &hi.v) {
+                (Expr::Int(a), Expr::Int(b)) => (*a, *b),
+                _ => {
+                    return diag(
+                        "`for` in `rev host fn` needs constant literal bounds — data-dependent loops cannot be all-input proved (bounded termination is required)",
+                        s.line,
+                        s.col,
+                    )
+                }
+            };
+            if hi_n < lo_n {
+                return diag("`for` bounds are empty or reversed (hi < lo)", s.line, s.col);
+            }
+            if hi_n - lo_n > 4096 {
+                return diag(
+                    "`for` trip count exceeds the bounded fragment limit (4096)",
+                    s.line,
+                    s.col,
+                );
+            }
+            if env.contains_key(&var.v) || cx.vars.contains(&var.v) || cx.state_arg == var.v {
+                return diag(
+                    format!("loop variable `{}` shadows an existing binding", var.v),
+                    var.line,
+                    var.col,
+                );
+            }
+            let mut benv = env.clone();
+            benv.insert(var.v.clone(), Bind::Let);
+            for st in body {
+                hstmt(st, &mut benv, false, true, cx, hrev)?;
+            }
+            Ok(())
+        }
+        Stmt::While { .. } => diag(
+            "`while` is unbounded — `prove` requires bounded termination; use a constant-trip `for` loop in `rev host fn`",
+            s.line,
+            s.col,
+        ),
         Stmt::Return(e) => {
             if !is_last {
                 return diag("`return` in `rev host fn` must be the last statement", s.line, s.col);

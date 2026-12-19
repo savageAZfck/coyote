@@ -216,6 +216,109 @@ fn inv_hblock(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
     }
 }
 
+fn subst_expr(e: &Sp<Expr>, var: &str, val: i64) -> Sp<Expr> {
+    let r = match &e.v {
+        Expr::Ident(n) if n == var => Expr::Int(val),
+        Expr::Unary(op, a) => Expr::Unary(*op, Box::new(subst_expr(a, var, val))),
+        Expr::Bin(op, a, b) => Expr::Bin(
+            *op,
+            Box::new(subst_expr(a, var, val)),
+            Box::new(subst_expr(b, var, val)),
+        ),
+        Expr::Call(n, args, named) => Expr::Call(
+            n.clone(),
+            args.iter().map(|a| subst_expr(a, var, val)).collect(),
+            named.iter().map(|(k, a)| (k.clone(), subst_expr(a, var, val))).collect(),
+        ),
+        Expr::Uncall(n, args) => Expr::Uncall(
+            n.clone(),
+            args.iter().map(|a| subst_expr(a, var, val)).collect(),
+        ),
+        Expr::Field(base, f) => Expr::Field(Box::new(subst_expr(base, var, val)), f.clone()),
+        Expr::Try(a) => Expr::Try(Box::new(subst_expr(a, var, val))),
+        Expr::StructLit(n, fs) => Expr::StructLit(
+            n.clone(),
+            fs.iter().map(|(k, x)| (k.clone(), subst_expr(x, var, val))).collect(),
+        ),
+        Expr::VecLit(xs) => Expr::VecLit(xs.iter().map(|x| subst_expr(x, var, val)).collect()),
+        Expr::MapLit(xs) => Expr::MapLit(
+            xs.iter()
+                .map(|(k, v)| (subst_expr(k, var, val), subst_expr(v, var, val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    sp(r, e.line, e.col)
+}
+
+fn subst_stmt(st: &Sp<Stmt>, var: &str, val: i64) -> Sp<Stmt> {
+    let r = match &st.v {
+        Stmt::Let { name, hty, ty, mutable, expr } => Stmt::Let {
+            name: name.clone(),
+            hty: hty.clone(),
+            ty: ty.clone(),
+            mutable: *mutable,
+            expr: subst_expr(expr, var, val),
+        },
+        Stmt::Assign { name, op, expr } => Stmt::Assign {
+            name: name.clone(),
+            op: *op,
+            expr: subst_expr(expr, var, val),
+        },
+        Stmt::Store { target, op, expr } => Stmt::Store {
+            target: subst_expr(target, var, val),
+            op: *op,
+            expr: subst_expr(expr, var, val),
+        },
+        Stmt::If { cond, then, els } => Stmt::If {
+            cond: subst_expr(cond, var, val),
+            then: then.iter().map(|x| subst_stmt(x, var, val)).collect(),
+            els: els.iter().map(|x| subst_stmt(x, var, val)).collect(),
+        },
+        Stmt::RevIf { test, assertion, then, els } => Stmt::RevIf {
+            test: subst_expr(test, var, val),
+            assertion: subst_expr(assertion, var, val),
+            then: then.iter().map(|x| subst_stmt(x, var, val)).collect(),
+            els: els.iter().map(|x| subst_stmt(x, var, val)).collect(),
+        },
+        Stmt::Swap { left, right } => Stmt::Swap {
+            left: subst_expr(left, var, val),
+            right: subst_expr(right, var, val),
+        },
+        Stmt::Uncall { name, args } => Stmt::Uncall {
+            name: name.clone(),
+            args: args.iter().map(|x| subst_expr(x, var, val)).collect(),
+        },
+        Stmt::Match { expr, arms } => Stmt::Match {
+            expr: subst_expr(expr, var, val),
+            arms: arms
+                .iter()
+                .map(|(p, b)| (p.clone(), b.iter().map(|x| subst_stmt(x, var, val)).collect()))
+                .collect(),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: subst_expr(cond, var, val),
+            body: body.iter().map(|x| subst_stmt(x, var, val)).collect(),
+        },
+        Stmt::For { var: fv, lo, hi, body } => {
+            let inner = if fv.v == var {
+                body.clone()
+            } else {
+                body.iter().map(|x| subst_stmt(x, var, val)).collect()
+            };
+            Stmt::For {
+                var: fv.clone(),
+                lo: subst_expr(lo, var, val),
+                hi: subst_expr(hi, var, val),
+                body: inner,
+            }
+        }
+        Stmt::Return(Some(e)) => Stmt::Return(Some(subst_expr(e, var, val))),
+        other => other.clone(),
+    };
+    sp(r, st.line, st.col)
+}
+
 /// flip a composition call: `g(x, ...)` ↔ `uncall g(x, ...)`.
 fn invert_call_expr(e: &Sp<Expr>) -> Sp<Expr> {
     match &e.v {
@@ -279,6 +382,15 @@ fn inv_hstmt(s: &Sp<Stmt>, out: &mut Vec<Sp<Stmt>>) {
             ));
         }
         Stmt::Swap { .. } => out.push(s.clone()), // self-inverse
+        Stmt::For { var, lo, hi, body } => {
+            let (Expr::Int(a), Expr::Int(b)) = (&lo.v, &hi.v) else {
+                return;
+            };
+            for k in (*a..*b).rev() {
+                let sub: Vec<Sp<Stmt>> = body.iter().map(|x| subst_stmt(x, &var.v, k)).collect();
+                inv_hblock(&sub, out);
+            }
+        }
         // seed inits, pure lets (hoisted), discarded exprs, and the
         // return tail are all handled by the caller.
         _ => {}

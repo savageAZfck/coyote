@@ -500,6 +500,55 @@ impl P {
             Tok::Match | Tok::While | Tok::For | Tok::Break | Tok::Continue if !host => {
                 diag("control flow is host-stratum — wrap it in `host fn`", l, c)
             }
+            Tok::Switch => {
+                self.bump();
+                let sel = self.expr()?;
+                self.expect(&Tok::LBrace)?;
+                let mut cases: Vec<(Option<i64>, Vec<Sp<Stmt>>)> = Vec::new();
+                while self.peek() != &Tok::RBrace && self.peek() != &Tok::Eof {
+                    let (cl, cc) = self.at();
+                    let case = match self.bump() {
+                        Tok::Int(n) => Some(n),
+                        Tok::Ident(s) if s == "_" => None,
+                        Tok::Else => None,
+                        t => return diag(format!("expected switch case literal or `_`, found {t:?}"), cl, cc),
+                    };
+                    self.expect(&Tok::FatArrow)?;
+                    let body = self.block(host)?;
+                    cases.push((case, body));
+                }
+                self.expect(&Tok::RBrace)?;
+                let Some((None, default)) = cases.last().cloned() else {
+                    return diag("`switch` needs a final `_ => { ... }` default arm", l, c);
+                };
+                let mut tail: Vec<Sp<Stmt>> = default;
+                for (case, body) in cases[..cases.len() - 1].iter().rev() {
+                    let Some(case_val) = case else {
+                        return diag("`switch` default `_` arm must be last", l, c);
+                    };
+                    let cond = sp(
+                        Expr::Bin(
+                            BinOp::Eq,
+                            Box::new(sel.clone()),
+                            Box::new(sp(Expr::Int(*case_val), l, c)),
+                        ),
+                        l,
+                        c,
+                    );
+                    let rif = sp(
+                        Stmt::RevIf {
+                            test: cond.clone(),
+                            assertion: cond,
+                            then: body.clone(),
+                            els: tail,
+                        },
+                        l,
+                        c,
+                    );
+                    tail = vec![rif];
+                }
+                Ok(tail.remove(0))
+            }
             Tok::Match => {
                 self.bump();
                 let expr = self.expr()?;
