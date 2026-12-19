@@ -279,11 +279,207 @@ fn fn_pos(f: &Fn) -> (usize, usize) {
     }
 }
 
+fn const_int(e: &Sp<Expr>) -> Option<i64> {
+    match &e.v {
+        Expr::Int(n) => Some(*n),
+        Expr::Unary(UnOp::Neg, a) => const_int(a).map(|v| -v),
+        Expr::Unary(UnOp::Not, a) => const_int(a).map(|v| !v),
+        Expr::Bin(BinOp::Add, a, b) => const_int(a)?.checked_add(const_int(b)?),
+        Expr::Bin(BinOp::Sub, a, b) => const_int(a)?.checked_sub(const_int(b)?),
+        Expr::Bin(BinOp::Mul, a, b) => const_int(a)?.checked_mul(const_int(b)?),
+        _ => None,
+    }
+}
+
+/// Static tensor shape and index checks for tensor `rev fn`s. The shape
+/// is part of the type; constant indices must stay inside every known
+/// dimension and dynamic indices are rejected fail-closed.
+fn check_shape_index(stmts: &[Sp<Stmt>], dims: &mut HashMap<String, Vec<i64>>) -> CResult<()> {
+    fn walk_expr(
+        e: &Sp<Expr>,
+        dims: &HashMap<String, Vec<i64>>,
+    ) -> CResult<()> {
+        match &e.v {
+            Expr::Index(base, idxs) => {
+                walk_expr(base, dims)?;
+                let known = match &base.v {
+                    Expr::Ident(n) => dims.get(n),
+                    _ => None,
+                };
+                if let Some(d) = known {
+                    if idxs.len() > d.len() {
+                        return diag(
+                            format!(
+                                "shape check: {} indices applied to a {}-dimensional tensor",
+                                idxs.len(),
+                                d.len()
+                            ),
+                            e.line,
+                            e.col,
+                        );
+                    }
+                    for (k, ix) in idxs.iter().enumerate() {
+                        let dk = d[k];
+                        match &ix.v {
+                            Index::Expr(x) => {
+                                walk_expr(x, dims)?;
+                                let Some(v) = const_int(x) else {
+                                    return diag(
+                                        "index check: tensor index must be a constant integer in a rev fn (static bounds required)",
+                                        x.line,
+                                        x.col,
+                                    );
+                                };
+                                if v < 0 || v >= dk {
+                                    return diag(
+                                        format!("index check: index {v} out of bounds for dimension {k} of size {dk}"),
+                                        x.line,
+                                        x.col,
+                                    );
+                                }
+                            }
+                            Index::Range(a, b) => {
+                                let mut lo = 0i64;
+                                let mut hi = dk;
+                                if let Some(a) = a {
+                                    walk_expr(a, dims)?;
+                                    let Some(v) = const_int(a) else {
+                                        return diag(
+                                            "index check: slice bound must be a constant integer in a rev fn",
+                                            a.line,
+                                            a.col,
+                                        );
+                                    };
+                                    lo = v;
+                                }
+                                if let Some(b) = b {
+                                    walk_expr(b, dims)?;
+                                    let Some(v) = const_int(b) else {
+                                        return diag(
+                                            "index check: slice bound must be a constant integer in a rev fn",
+                                            b.line,
+                                            b.col,
+                                        );
+                                    };
+                                    hi = v;
+                                }
+                                if lo < 0 || hi > dk || lo > hi {
+                                    return diag(
+                                        format!("index check: slice {lo}..{hi} out of bounds for dimension {k} of size {dk}"),
+                                        e.line,
+                                        e.col,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Unary(_, x) | Expr::Transpose(x) | Expr::Try(x) => walk_expr(x, dims),
+            Expr::Bin(_, a, b) => {
+                walk_expr(a, dims)?;
+                walk_expr(b, dims)
+            }
+            Expr::Call(_, args, named) => {
+                for a in args {
+                    walk_expr(a, dims)?;
+                }
+                for (_, a) in named {
+                    walk_expr(a, dims)?;
+                }
+                Ok(())
+            }
+            Expr::Uncall(_, args) => {
+                for a in args {
+                    walk_expr(a, dims)?;
+                }
+                Ok(())
+            }
+            Expr::VecLit(v) => {
+                for x in v {
+                    walk_expr(x, dims)?;
+                }
+                Ok(())
+            }
+            Expr::MapLit(v) => {
+                for (k, x) in v {
+                    walk_expr(k, dims)?;
+                    walk_expr(x, dims)?;
+                }
+                Ok(())
+            }
+            Expr::StructLit(_, v) => {
+                for (_, x) in v {
+                    walk_expr(x, dims)?;
+                }
+                Ok(())
+            }
+            Expr::Field(x, _) => walk_expr(x, dims),
+            _ => Ok(()),
+        }
+    }
+    for s in stmts {
+        match &s.v {
+            Stmt::Let { name, expr, .. } => {
+                walk_expr(expr, dims)?;
+                if let Expr::Ident(src) = &expr.v {
+                    if let Some(d) = dims.get(src).cloned() {
+                        dims.insert(name.v.clone(), d);
+                    }
+                }
+            }
+            Stmt::Assign { expr, .. } | Stmt::Expr(expr) => walk_expr(expr, dims)?,
+            Stmt::If { cond, then, els } => {
+                walk_expr(cond, dims)?;
+                check_shape_index(then, dims)?;
+                check_shape_index(els, dims)?;
+            }
+            Stmt::RevIf { test, assertion, then, els } => {
+                walk_expr(test, dims)?;
+                walk_expr(assertion, dims)?;
+                check_shape_index(then, dims)?;
+                check_shape_index(els, dims)?;
+            }
+            Stmt::Swap { left, right } => {
+                walk_expr(left, dims)?;
+                walk_expr(right, dims)?;
+            }
+            Stmt::Return(Some(e)) => walk_expr(e, dims)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_fn(
     f: &Fn,
     fns: &HashMap<&str, (Target, usize)>,
     params: &HashSet<String>,
 ) -> CResult<()> {
+    let mut dims: HashMap<String, Vec<i64>> = HashMap::new();
+    for (name, ty) in &f.args {
+        if !ty.v.dims.is_empty() {
+            let mut ds = Vec::new();
+            for d in &ty.v.dims {
+                match d {
+                    crate::ast::Dim::Lit(v) => ds.push(*v),
+                    crate::ast::Dim::Name(s) => {
+                        return diag(
+                            format!(
+                                "shape check: tensor argument `{}` uses symbolic dimension `{s}` — fixed-shape tensor arguments are required",
+                                name.v
+                            ),
+                            name.line,
+                            name.col,
+                        );
+                    }
+                }
+            }
+            dims.insert(name.v.clone(), ds);
+        }
+    }
+    check_shape_index(&f.body, &mut dims)?;
     // i64 tensor rung: bodies must stay inside the statically
     // lowerable expression class (see i64_expr_ok).
     if let Some((_, sty)) = f.args.first() {
@@ -683,6 +879,70 @@ fn expr_ok(e: &Sp<Expr>) -> CResult<()> {
     Ok(())
 }
 
+/// count occurrences of one identifier in an expression — used by the
+/// linear-ownership rule (no fanout of a state var in one update).
+fn count_ident(e: &Sp<Expr>, name: &str, out: &mut usize) {
+    match &e.v {
+        Expr::Ident(n) => {
+            if n == name {
+                *out += 1;
+            }
+        }
+        Expr::Unary(_, x) | Expr::Transpose(x) | Expr::Try(x) => count_ident(x, name, out),
+        Expr::Bin(_, a, b) => {
+            count_ident(a, name, out);
+            count_ident(b, name, out);
+        }
+        Expr::Call(_, args, named) => {
+            for a in args {
+                count_ident(a, name, out);
+            }
+            for (_, a) in named {
+                count_ident(a, name, out);
+            }
+        }
+        Expr::Uncall(_, args) => {
+            for a in args {
+                count_ident(a, name, out);
+            }
+        }
+        Expr::Index(x, idx) => {
+            count_ident(x, name, out);
+            for i in idx {
+                match &i.v {
+                    Index::Expr(e) => count_ident(e, name, out),
+                    Index::Range(a, b) => {
+                        if let Some(a) = a {
+                            count_ident(a, name, out);
+                        }
+                        if let Some(b) = b {
+                            count_ident(b, name, out);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Field(x, _) => count_ident(x, name, out),
+        Expr::VecLit(v) => {
+            for x in v {
+                count_ident(x, name, out);
+            }
+        }
+        Expr::MapLit(v) => {
+            for (k, x) in v {
+                count_ident(k, name, out);
+                count_ident(x, name, out);
+            }
+        }
+        Expr::StructLit(_, v) => {
+            for (_, x) in v {
+                count_ident(x, name, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// every identifier occurring free in `e` — used for the Janus
 /// no-self-reference rule on reversible updates.
 fn free_vars(e: &Sp<Expr>, out: &mut HashSet<String>) {
@@ -1042,6 +1302,21 @@ fn hstmt(
             }
             let mut fv = HashSet::new();
             free_vars(expr, &mut fv);
+            // Linear ownership: a state var may not be duplicated inside
+            // one update expression (fanout violates the no-cloning rule).
+            for sv in &cx.vars {
+                let mut uses = 0usize;
+                count_ident(expr, sv, &mut uses);
+                if uses > 1 {
+                    return diag(
+                        format!(
+                            "linear ownership: state var `{sv}` appears {uses} times in one update — fanout is not reversible"
+                        ),
+                        expr.line,
+                        expr.col,
+                    );
+                }
+            }
             if fv.contains(&cx.state_arg) {
                 return diag(
                     "update RHS may not read the state arg — in the inverse it is the output",
@@ -1318,10 +1593,10 @@ fn check_compose(
             c,
         );
     };
-    if !matches!(g.args[0].1.v, HTy::I64) {
+    if !g.args[0].1.v.is_int_scalar() {
         return diag(
             format!(
-                "composition needs a scalar `i64` state callee — `{callee_name}` has a struct state thread"
+                "composition needs a fixed-width integer scalar state callee — `{callee_name}` has a struct state thread"
             ),
             l,
             c,

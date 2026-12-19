@@ -15,6 +15,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, PartialEq)]
 pub enum RTy {
     I64,
+    U32,
+    U64,
+    I128,
+    U128,
     F64,
     Bool,
     Str,
@@ -39,6 +43,10 @@ impl RTy {
     pub fn show(&self, structs: &[StructDef], enums: &[EnumDef]) -> String {
         match self {
             RTy::I64 => "i64".into(),
+            RTy::U32 => "u32".into(),
+            RTy::U64 => "u64".into(),
+            RTy::I128 => "i128".into(),
+            RTy::U128 => "u128".into(),
             RTy::F64 => "f64".into(),
             RTy::Bool => "bool".into(),
             RTy::Str => "str".into(),
@@ -342,6 +350,10 @@ impl Hk {
     fn resolve(&self, t: &HTy, l: usize, c: usize) -> CResult<RTy> {
         Ok(match t {
             HTy::I64 => RTy::I64,
+            HTy::U32 => RTy::U32,
+            HTy::U64 => RTy::U64,
+            HTy::I128 => RTy::I128,
+            HTy::U128 => RTy::U128,
             HTy::F64 => RTy::F64,
             HTy::Bool => RTy::Bool,
             HTy::Str => RTy::Str,
@@ -620,7 +632,7 @@ impl Hk {
                 let a = self.expr(a, env, loops)?;
                 match op {
                     UnOp::Neg => match a.ty {
-                        RTy::I64 | RTy::F64 => Ok(HT {
+                        RTy::I64 | RTy::F64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 => Ok(HT {
                             ty: a.ty.clone(),
                             e: HE::Un(*op, Box::new(a)),
                         }),
@@ -646,6 +658,10 @@ impl Hk {
                 let ty = match op {
                     BinOp::Add => match (&a.ty, &b.ty) {
                         (RTy::I64, RTy::I64) => RTy::I64,
+                        (RTy::U32, RTy::U32) => RTy::U32,
+                        (RTy::U64, RTy::U64) => RTy::U64,
+                        (RTy::I128, RTy::I128) => RTy::I128,
+                        (RTy::U128, RTy::U128) => RTy::U128,
                         (RTy::F64, RTy::F64) => RTy::F64,
                         (RTy::Str, RTy::Str) => RTy::Str,
                         (RTy::Tensor(ta), RTy::Tensor(tb))
@@ -669,6 +685,10 @@ impl Hk {
                     },
                     BinOp::Sub | BinOp::Mul | BinOp::Div => match (&a.ty, &b.ty) {
                         (RTy::I64, RTy::I64) => RTy::I64,
+                        (RTy::U32, RTy::U32) => RTy::U32,
+                        (RTy::U64, RTy::U64) => RTy::U64,
+                        (RTy::I128, RTy::I128) => RTy::I128,
+                        (RTy::U128, RTy::U128) => RTy::U128,
                         (RTy::F64, RTy::F64) => RTy::F64,
                         (RTy::Tensor(ta), RTy::Tensor(tb))
                             if ta.dims == tb.dims && ta.dt == tb.dt =>
@@ -708,9 +728,13 @@ impl Hk {
                         RTy::Bool
                     }
                     BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => match (&a.ty, &b.ty) {
-                        (RTy::I64, RTy::I64) | (RTy::F64, RTy::F64) | (RTy::Str, RTy::Str) => {
-                            RTy::Bool
-                        }
+                        (RTy::I64, RTy::I64)
+                        | (RTy::U32, RTy::U32)
+                        | (RTy::U64, RTy::U64)
+                        | (RTy::I128, RTy::I128)
+                        | (RTy::U128, RTy::U128)
+                        | (RTy::F64, RTy::F64)
+                        | (RTy::Str, RTy::Str) => RTy::Bool,
                         _ => {
                             return diag(
                                 format!(
@@ -1238,14 +1262,14 @@ impl Hk {
             "i64" => {
                 arity(1)?;
                 match &args[0].ty {
-                    RTy::I64 | RTy::F64 | RTy::Bool | RTy::Token => Ok(RTy::I64),
+                    RTy::I64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 | RTy::F64 | RTy::Bool | RTy::Token => Ok(RTy::I64),
                     t => diag(format!("i64() on {}", self.show(t)), l, c),
                 }
             }
             "f64" => {
                 arity(1)?;
                 match &args[0].ty {
-                    RTy::I64 | RTy::F64 => Ok(RTy::F64),
+                    RTy::I64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 | RTy::F64 => Ok(RTy::F64),
                     t => diag(format!("f64() on {}", self.show(t)), l, c),
                 }
             }
@@ -1796,16 +1820,16 @@ impl Hk {
                 match op {
                     AssignOp::Set => {}
                     AssignOp::Add => match vty {
-                        RTy::I64 | RTy::F64 | RTy::Str | RTy::Tensor(_) => {}
-                        _ => return diag("+= needs i64/f64/str/tensor", l, c),
+                        RTy::I64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 | RTy::F64 | RTy::Str | RTy::Tensor(_) => {}
+                        _ => return diag("+= needs numeric/str/tensor", l, c),
                     },
                     AssignOp::Xor => match vty {
-                        RTy::I64 | RTy::Tensor(_) => {}
-                        _ => return diag("^= needs i64/tensor", l, c),
+                        RTy::I64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 | RTy::Tensor(_) => {}
+                        _ => return diag("^= needs integer/tensor", l, c),
                     },
                     _ => match vty {
-                        RTy::I64 | RTy::F64 | RTy::Tensor(_) => {}
-                        _ => return diag("compound assignment needs i64/f64/tensor", l, c),
+                        RTy::I64 | RTy::U32 | RTy::U64 | RTy::I128 | RTy::U128 | RTy::F64 | RTy::Tensor(_) => {}
+                        _ => return diag("compound assignment needs numeric/tensor", l, c),
                     },
                 }
                 Ok(HS::Assign {

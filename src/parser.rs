@@ -143,6 +143,30 @@ impl P {
                         HTy::I64
                     }
                 }
+                "u32" => {
+                    if self.peek() == &Tok::LBracket {
+                        return diag("fixed-width tensors are i64 only — u32 is a scalar host type", l, c);
+                    }
+                    HTy::U32
+                }
+                "u64" => {
+                    if self.peek() == &Tok::LBracket {
+                        return diag("fixed-width tensors are i64 only — u64 is a scalar host type", l, c);
+                    }
+                    HTy::U64
+                }
+                "i128" => {
+                    if self.peek() == &Tok::LBracket {
+                        return diag("fixed-width tensors are i64 only — i128 is a scalar host type", l, c);
+                    }
+                    HTy::I128
+                }
+                "u128" => {
+                    if self.peek() == &Tok::LBracket {
+                        return diag("fixed-width tensors are i64 only — u128 is a scalar host type", l, c);
+                    }
+                    HTy::U128
+                }
                 "f64" => HTy::F64,
                 "bool" => HTy::Bool,
                 "str" => HTy::Str,

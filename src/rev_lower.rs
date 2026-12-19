@@ -27,7 +27,7 @@
 //! A `rev fn` with an `inv name` clause is skipped: that inverse is
 //! hand-written and oracle-verified instead of derived.
 
-use crate::ast::{sp, AssignOp, Expr, Fn, HFn, Sp, Stmt, Target};
+use crate::ast::{sp, AssignOp, Expr, Fn, HFn, Sp, Stmt, Target, UnOp};
 
 /// invert a compound-assign op — Add↔Sub, Xor is self-inverse.
 /// Set/Mul/Div never reach here (revck rejects them).
@@ -363,22 +363,31 @@ fn inv_hstmt(s: &Sp<Stmt>, out: &mut Vec<Sp<Stmt>>) {
             els,
         } => {
             // `if t {S} else {T} fi a` — `a` is true iff the then-branch
-            // ran. Inverse: `if a {inv(S)} else {inv(T)} fi t` — the
-            // branches keep their correspondence (a-true means S ran),
-            // contents invert, predicates swap roles.
+            // ran. Inverse emits the else arm first: `if !a {inv(T)}
+            // else {inv(S)} fi !t`. Because `a` and `t` agree, the arms
+            // run under the same mutually exclusive guards as the
+            // reverse of the forward gate sequence (else then, then).
             let mut it = Vec::new();
             inv_hblock(then, &mut it);
             let mut ie = Vec::new();
             inv_hblock(els, &mut ie);
+            let l = s.line;
+            let c = s.col;
+            let not_a = sp(
+                Expr::Unary(UnOp::Not, Box::new(assertion.clone())),
+                l,
+                c,
+            );
+            let not_t = sp(Expr::Unary(UnOp::Not, Box::new(test.clone())), l, c);
             out.push(sp(
                 Stmt::RevIf {
-                    test: assertion.clone(),
-                    assertion: test.clone(),
-                    then: it,
-                    els: ie,
+                    test: not_a,
+                    assertion: not_t,
+                    then: ie,
+                    els: it,
                 },
-                s.line,
-                s.col,
+                l,
+                c,
             ));
         }
         Stmt::Swap { .. } => out.push(s.clone()), // self-inverse

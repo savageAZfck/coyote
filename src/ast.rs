@@ -72,6 +72,10 @@ impl Ty {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HTy {
     I64,
+    U32,
+    U64,
+    I128,
+    U128,
     F64,
     Bool,
     Str,
@@ -97,6 +101,21 @@ pub enum HTy {
     /// provenance may not enter a `det` param. Transparent for type
     /// identity — the qualifier is a flow contract, not a new type.
     Det(Box<HTy>),
+}
+
+impl HTy {
+    /// Scalar bit width for fixed-width integer host types.
+    pub fn int_bits(&self) -> Option<usize> {
+        match self {
+            HTy::U32 => Some(32),
+            HTy::I64 | HTy::U64 => Some(64),
+            HTy::I128 | HTy::U128 => Some(128),
+            _ => None,
+        }
+    }
+    pub fn is_int_scalar(&self) -> bool {
+        self.int_bits().is_some()
+    }
 }
 
 /// Declared determinism mode on a host function.
