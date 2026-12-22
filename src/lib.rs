@@ -14,6 +14,7 @@ pub mod inspect_fmt;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+pub mod quantum;
 pub mod repl;
 pub mod rev_lower;
 pub mod revck;

@@ -1429,6 +1429,8 @@ pub struct Checked {
     pub ane: Vec<(String, TProgram)>,
     /// the host stratum, present iff the file has `host fn`s.
     pub host: Option<crate::hostck::HProgram>,
+    /// lowered gate-level DAG for quantum host functions, when present.
+    pub quantum: Option<crate::quantum::QuantumDag>,
     /// true when a `host fn main` exists — the organism entry.
     pub organism: bool,
     pub invariants: Vec<String>,
@@ -1699,6 +1701,7 @@ pub fn check_all(p: &Program) -> CResult<Checked> {
         return Ok(Checked {
             ane: vec![("main".to_string(), prog)],
             host: None,
+            quantum: None,
             organism: false,
             invariants,
             caps,
@@ -1743,9 +1746,15 @@ pub fn check_all(p: &Program) -> CResult<Checked> {
         p, &hostfns, &externs, &structs, &enums, &caps, &ck, &ane, &tables,
     )?;
     let organism = hostfns.iter().any(|f| f.v.name == "main");
+    let quantum = if crate::quantum::uses_quantum(&host) {
+        Some(crate::quantum::lower_quantum(&host).map_err(|msg| Diag { msg, line: 0, col: 0 })?)
+    } else {
+        None
+    };
     Ok(Checked {
         ane,
         host: Some(host),
+        quantum,
         organism,
         invariants,
         caps,

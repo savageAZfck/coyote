@@ -173,6 +173,24 @@ impl P {
                 "token" => HTy::Token,
                 "dfa" => HTy::Dfa,
                 "peer" => HTy::Peer,
+                "Qubit" => HTy::Qubit,
+                "QReg" => {
+                    self.expect(&Tok::Lt)?;
+                    let (nl, nc) = self.at();
+                    let n = match self.bump() {
+                        Tok::Int(n) if n > 0 => n as usize,
+                        Tok::Int(n) => {
+                            return diag(
+                                format!("QReg width must be positive, found {n}"),
+                                nl,
+                                nc,
+                            )
+                        }
+                        t => return diag(format!("expected QReg width, found {t:?}"), nl, nc),
+                    };
+                    self.expect(&Tok::Gt)?;
+                    HTy::QReg(n)
+                }
                 "unit" => HTy::Unit,
                 "ane" => {
                     self.expect(&Tok::LParen)?;

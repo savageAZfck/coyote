@@ -34,6 +34,10 @@ pub enum RTy {
     AneFn(Vec<RTy>, Box<RTy>),
     /// `peer` — a treaty-bound handle to another organism.
     Peer,
+    /// linear single qubit
+    Qubit,
+    /// linear fixed-width qubit register
+    QReg(usize),
 }
 
 pub type StructDef = (String, Vec<(String, RTy)>);
@@ -67,6 +71,8 @@ impl RTy {
                 r.show(structs, enums),
             ),
             RTy::Peer => "peer".into(),
+            RTy::Qubit => "Qubit".into(),
+            RTy::QReg(n) => format!("QReg<{n}>"),
         }
     }
 }
@@ -126,6 +132,26 @@ pub const NATIVE_NAMES: &[&str] = &[
     "shr",    // (i64, i64) -> i64 — shift right (logical), masked
     "rotl",   // (i64, i64) -> i64 — rotate left, masked
     "ror",    // (i64, i64) -> i64 — rotate right, masked
+    "ancilla", // () -> Qubit — allocate a linear quantum wire
+    "uncompute", // (Qubit) -> unit — coherently uncompute a linear ancilla
+    "measure", // (Qubit) -> i64 — measure and consume a linear qubit
+    "x",      // (Qubit) -> Qubit — Pauli X, linear move-through
+    "h",      // (Qubit) -> Qubit — Hadamard, linear move-through
+    "z",      // (Qubit) -> Qubit — Pauli Z, linear move-through
+    "s",      // (Qubit) -> Qubit — phase S, linear move-through
+    "sdg",    // (Qubit) -> Qubit — phase S-dagger, linear move-through
+    "t",      // (Qubit) -> Qubit — phase T, linear move-through
+    "tdg",    // (Qubit) -> Qubit — phase T-dagger, linear move-through
+    "cx",     // (Qubit, Qubit) -> QReg<2> — explicit CNOT fan-out/consume
+    "qreg_x", // (QReg<N>) -> QReg<N>
+    "qreg_h", // (QReg<N>) -> QReg<N>
+    "qreg_z", // (QReg<N>) -> QReg<N>
+    "qreg_s", // (QReg<N>) -> QReg<N>
+    "qreg_sdg", // (QReg<N>) -> QReg<N>
+    "qreg_t", // (QReg<N>) -> QReg<N>
+    "qreg_tdg", // (QReg<N>) -> QReg<N>
+    "qreg_cx", // (QReg<N>, i64 ctrl, i64 tgt) -> QReg<N>
+    "qreg_measure", // (QReg<N>, i64 idx) -> i64 — measure consumes the register
 ];
 
 /// natives that are pure functions of their arguments — no effects,
@@ -336,10 +362,112 @@ struct Hk {
     direct_steering: Vec<Option<(String, usize, usize)>>,
 }
 
-type HEnv = Vec<HashMap<String, (RTy, bool)>>; // name → (ty, mutable)
+#[derive(Clone, Debug)]
+struct HBind {
+    ty: RTy,
+    mutable: bool,
+    moved: bool,
+}
 
-fn lookup<'a>(env: &'a HEnv, n: &str) -> Option<&'a (RTy, bool)> {
+type HEnv = Vec<HashMap<String, HBind>>; // name → binding
+
+fn is_linear(t: &RTy) -> bool {
+    matches!(t, RTy::Qubit | RTy::QReg(_))
+}
+
+fn lookup<'a>(env: &'a HEnv, n: &str) -> Option<&'a HBind> {
     env.iter().rev().find_map(|s| s.get(n))
+}
+
+fn lookup_mut<'a>(env: &'a mut HEnv, n: &str) -> Option<&'a mut HBind> {
+    env.iter_mut().rev().find_map(|s| s.get_mut(n))
+}
+
+fn bind(env: &mut HEnv, name: &str, ty: RTy, mutable: bool) {
+    env.last_mut().unwrap().insert(
+        name.to_string(),
+        HBind {
+            ty,
+            mutable,
+            moved: false,
+        },
+    );
+}
+
+fn pop_scope_checked(env: &mut HEnv, l: usize, c: usize) -> CResult<()> {
+    if let Some(scope) = env.pop() {
+        for (n, b) in scope {
+            if is_linear(&b.ty) && !b.moved {
+                return diag(
+                    format!("linear value `{n}` must be consumed or returned before leaving scope"),
+                    l,
+                    c,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_linear_consumed(env: &HEnv, l: usize, c: usize) -> CResult<()> {
+    for scope in env {
+        for (n, b) in scope {
+            if is_linear(&b.ty) && !b.moved {
+                return diag(
+                    format!("linear value `{n}` must be consumed or returned exactly once"),
+                    l,
+                    c,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_outer_linear_unchanged(before: &HEnv, after: &HEnv, l: usize, c: usize) -> CResult<()> {
+    for (si, scope) in before.iter().enumerate() {
+        for (n, b) in scope {
+            if !is_linear(&b.ty) {
+                continue;
+            }
+            let now = after
+                .get(si)
+                .and_then(|s| s.get(n))
+                .map(|x| x.moved)
+                .unwrap_or(b.moved);
+            if now != b.moved {
+                return diag(
+                    format!("linear value `{n}` cannot be moved inside a loop or match arm"),
+                    l,
+                    c,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_if_linear(before: &HEnv, then_env: &HEnv, else_env: &HEnv, env: &mut HEnv, l: usize, c: usize) -> CResult<()> {
+    for (si, scope) in before.iter().enumerate() {
+        for (n, b) in scope {
+            if !is_linear(&b.ty) {
+                continue;
+            }
+            let tm = then_env.get(si).and_then(|s| s.get(n)).map(|x| x.moved).unwrap_or(b.moved);
+            let em = else_env.get(si).and_then(|s| s.get(n)).map(|x| x.moved).unwrap_or(b.moved);
+            if tm != em {
+                return diag(
+                    format!("linear value `{n}` must be consumed in both branches of `if`"),
+                    l,
+                    c,
+                );
+            }
+            if let Some(dst) = env.get_mut(si).and_then(|s| s.get_mut(n)) {
+                dst.moved = tm;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Hk {
@@ -361,6 +489,8 @@ impl Hk {
             HTy::Token => RTy::Token,
             HTy::Dfa => RTy::Dfa,
             HTy::Peer => RTy::Peer,
+            HTy::Qubit => RTy::Qubit,
+            HTy::QReg(n) => RTy::QReg(*n),
             HTy::Tensor(ty) => {
                 let mut dims = Vec::new();
                 for d in &ty.dims {
@@ -604,8 +734,18 @@ impl Hk {
                         ty: RTy::Enum(ei),
                     });
                 }
-                if let Some((ty, _)) = lookup(env, s) {
-                    let ty = ty.clone();
+                if let Some(b) = lookup_mut(env, s) {
+                    if is_linear(&b.ty) {
+                        if b.moved {
+                            return diag(
+                                format!("use after move: linear value `{s}` was already consumed"),
+                                l,
+                                c,
+                            );
+                        }
+                        b.moved = true;
+                    }
+                    let ty = b.ty.clone();
                     return Ok(HT {
                         e: HE::Var(s.clone()),
                         ty,
@@ -1172,7 +1312,8 @@ impl Hk {
             });
         }
         // program-typed variable — `p(x)` where p: ane(...) -> ...
-        if let Some((RTy::AneFn(pargs, pret), _)) = lookup(env, name) {
+        if let Some(b) = lookup(env, name) {
+            if let RTy::AneFn(pargs, pret) = &b.ty {
             let (pargs, pret) = (pargs.clone(), pret.clone());
             if pos.len() != pargs.len() {
                 return diag(
@@ -1209,6 +1350,7 @@ impl Hk {
                 ty: (*pret).clone(),
                 e: HE::CallDyn(Box::new(callee), targs),
             });
+            }
         }
         diag(format!("unknown function {name:?}"), l, c)
     }
@@ -1601,6 +1743,100 @@ impl Hk {
                 }
                 Ok(RTy::I64)
             }
+            "ancilla" => {
+                arity(0)?;
+                Ok(RTy::Qubit)
+            }
+            "uncompute" => {
+                arity(1)?;
+                if args[0].ty != RTy::Qubit {
+                    return diag("uncompute(q: Qubit) expected", l, c);
+                }
+                Ok(RTy::Unit)
+            }
+            "measure" => {
+                arity(1)?;
+                if args[0].ty != RTy::Qubit {
+                    return diag("measure(q: Qubit) expected", l, c);
+                }
+                Ok(RTy::I64)
+            }
+            "x" | "h" | "z" | "s" | "sdg" | "t" | "tdg" => {
+                arity(1)?;
+                if args[0].ty != RTy::Qubit {
+                    return diag(format!("{name}(q: Qubit) expected"), l, c);
+                }
+                Ok(RTy::Qubit)
+            }
+            "cx" => {
+                arity(2)?;
+                if args[0].ty != RTy::Qubit || args[1].ty != RTy::Qubit {
+                    return diag("cx(ctrl: Qubit, tgt: Qubit) expected", l, c);
+                }
+                Ok(RTy::QReg(2))
+            }
+            "qreg_x" | "qreg_h" | "qreg_z" | "qreg_s" | "qreg_sdg" | "qreg_t" | "qreg_tdg" => {
+                arity(1)?;
+                match &args[0].ty {
+                    RTy::QReg(n) => Ok(RTy::QReg(*n)),
+                    t => diag(format!("{name}(r: QReg<N>) expected, found {}", self.show(t)), l, c),
+                }
+            }
+            "qreg_cx" => {
+                arity(3)?;
+                let n = match &args[0].ty {
+                    RTy::QReg(n) => *n,
+                    t => {
+                        return diag(
+                            format!("qreg_cx(r: QReg<N>, ctrl, tgt) expected, found {}", self.show(t)),
+                            l,
+                            c,
+                        )
+                    }
+                };
+                if args[1].ty != RTy::I64 || args[2].ty != RTy::I64 {
+                    return diag("qreg_cx indices must be i64", l, c);
+                }
+                for (i, p) in pos.iter().enumerate().skip(1) {
+                    if let Expr::Int(v) = &p.v {
+                        if *v < 0 || *v >= n as i64 {
+                            return diag(
+                                format!("qreg_cx index {v} out of bounds for QReg<{n}>"),
+                                p.line,
+                                p.col,
+                            );
+                        }
+                    }
+                    let _ = i;
+                }
+                Ok(RTy::QReg(n))
+            }
+            "qreg_measure" => {
+                arity(2)?;
+                let n = match &args[0].ty {
+                    RTy::QReg(n) => *n,
+                    t => {
+                        return diag(
+                            format!("qreg_measure(r: QReg<N>, idx) expected, found {}", self.show(t)),
+                            l,
+                            c,
+                        )
+                    }
+                };
+                if args[1].ty != RTy::I64 {
+                    return diag("qreg_measure index must be i64", l, c);
+                }
+                if let Expr::Int(v) = &pos[1].v {
+                    if *v < 0 || *v >= n as i64 {
+                        return diag(
+                            format!("qreg_measure index {v} out of bounds for QReg<{n}>"),
+                            pos[1].line,
+                            pos[1].col,
+                        );
+                    }
+                }
+                Ok(RTy::I64)
+            }
             _ => diag(format!("unknown native {name}"), l, c),
         }
     }
@@ -1686,11 +1922,9 @@ impl Hk {
                     // the continuation checks inside the Ok arm's
                     // scope — the let-name is bound there.
                     env.push(HashMap::new());
-                    env.last_mut()
-                        .unwrap()
-                        .insert(name.v.clone(), (ok_ty.clone(), *mutable));
+                    bind(env, &name.v, ok_ty.clone(), *mutable);
                     let cont = self.stmts(&body[i + 1..], env, ret, loops)?;
-                    env.pop();
+                    pop_scope_checked(env, name.line, name.col)?;
                     out.push(HS::Match {
                         expr: te,
                         arms: vec![
@@ -1733,9 +1967,7 @@ impl Hk {
                     if items.is_empty() {
                         let want = self.resolve(&ht.v, ht.line, ht.col)?;
                         if let RTy::Vec(_) = want {
-                            env.last_mut()
-                                .unwrap()
-                                .insert(name.v.clone(), (want.clone(), *mutable));
+                            bind(env, &name.v, want.clone(), *mutable);
                             return Ok(HS::Let {
                                 name: name.v.clone(),
                                 mutable: *mutable,
@@ -1752,9 +1984,7 @@ impl Hk {
                     if items.is_empty() {
                         let want = self.resolve(&ht.v, ht.line, ht.col)?;
                         if let RTy::Map(_, _) = want {
-                            env.last_mut()
-                                .unwrap()
-                                .insert(name.v.clone(), (want.clone(), *mutable));
+                            bind(env, &name.v, want.clone(), *mutable);
                             return Ok(HS::Let {
                                 name: name.v.clone(),
                                 mutable: *mutable,
@@ -1782,9 +2012,17 @@ impl Hk {
                         );
                     }
                 }
-                env.last_mut()
-                    .unwrap()
-                    .insert(name.v.clone(), (te.ty.clone(), *mutable));
+                if is_linear(&te.ty) && *mutable {
+                    return diag(
+                        format!(
+                            "linear value `{}` is move-only — declare it with `let`, not `var`",
+                            name.v
+                        ),
+                        l,
+                        c,
+                    );
+                }
+                bind(env, &name.v, te.ty.clone(), *mutable);
                 Ok(HS::Let {
                     name: name.v.clone(),
                     mutable: *mutable,
@@ -1792,12 +2030,26 @@ impl Hk {
                 })
             }
             Stmt::Assign { name, op, expr } => {
-                let (vty, mutable) = lookup(env, &name.v).cloned().ok_or(()).map_err(|_| Diag {
+                let bind = lookup(env, &name.v).cloned().ok_or(()).map_err(|_| Diag {
                     msg: format!("assignment to undeclared {}", name.v),
                     line: name.line,
                     col: name.col,
                 })?;
-                if !mutable {
+                let vty = bind.ty;
+                if is_linear(&vty) {
+                    return diag(
+                        format!(
+                            "linear value `{}` is move-only — reassignment would drop it",
+                            name.v
+                        ),
+                        l,
+                        c,
+                    );
+                }
+                if bind.moved {
+                    return diag(format!("use after move: `{}` was consumed", name.v), l, c);
+                }
+                if !bind.mutable {
                     return diag(
                         format!("{} is immutable — declare it with `var`", name.v),
                         name.line,
@@ -1936,12 +2188,17 @@ impl Hk {
                         cond.col,
                     );
                 }
+                let before = env.clone();
                 env.push(HashMap::new());
                 let t = self.stmts(then, env, ret, loops)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                let then_env = env.clone();
+                *env = before.clone();
                 env.push(HashMap::new());
                 let e = self.stmts(els, env, ret, loops)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                let else_env = env.clone();
+                merge_if_linear(&before, &then_env, &else_env, env, l, c)?;
                 Ok(HS::If {
                     cond: tc,
                     then: t,
@@ -1950,6 +2207,7 @@ impl Hk {
             }
             Stmt::Match { expr, arms } => {
                 let te = self.expr(expr, env, loops)?;
+                let before = env.clone();
                 let ei = match te.ty {
                     RTy::Enum(ei) => ei as usize,
                     _ => {
@@ -1968,9 +2226,11 @@ impl Hk {
                     match pat {
                         Pat::Wildcard(_, _) => {
                             has_wild = true;
+                            *env = before.clone();
                             env.push(HashMap::new());
                             let tb = self.stmts(body, env, ret, loops)?;
-                            env.pop();
+                            pop_scope_checked(env, l, c)?;
+                            check_outer_linear_unchanged(&before, env, l, c)?;
                             tarms.push((None, Vec::new(), tb));
                         }
                         Pat::Variant { name, binds } => {
@@ -2012,16 +2272,16 @@ impl Hk {
                                 );
                             }
                             covered.insert(vi);
+                            *env = before.clone();
                             env.push(HashMap::new());
                             let mut tbinds = Vec::new();
                             for (b, pty) in binds.iter().zip(ptys.iter()) {
-                                env.last_mut()
-                                    .unwrap()
-                                    .insert(b.v.clone(), (pty.clone(), false));
+                                bind(env, &b.v, pty.clone(), false);
                                 tbinds.push((b.v.clone(), pty.clone()));
                             }
                             let tb = self.stmts(body, env, ret, loops)?;
-                            env.pop();
+                            pop_scope_checked(env, l, c)?;
+                            check_outer_linear_unchanged(&before, env, l, c)?;
                             tarms.push((Some(vi as u32), tbinds, tb));
                         }
                     }
@@ -2039,6 +2299,8 @@ impl Hk {
                         }
                     }
                 }
+                check_outer_linear_unchanged(&before, env, l, c)?;
+                *env = before;
                 Ok(HS::Match {
                     expr: te,
                     arms: tarms,
@@ -2053,9 +2315,12 @@ impl Hk {
                         cond.col,
                     );
                 }
+                let before = env.clone();
                 env.push(HashMap::new());
                 let b = self.stmts(body, env, ret, loops + 1)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                check_outer_linear_unchanged(&before, env, l, c)?;
+                *env = before;
                 Ok(HS::While { cond: tc, body: b })
             }
             Stmt::For { var, lo, hi, body } => {
@@ -2064,12 +2329,13 @@ impl Hk {
                 if tlo.ty != RTy::I64 || thi.ty != RTy::I64 {
                     return diag("for ranges need i64 bounds", l, c);
                 }
+                let before = env.clone();
                 env.push(HashMap::new());
-                env.last_mut()
-                    .unwrap()
-                    .insert(var.v.clone(), (RTy::I64, false));
+                bind(env, &var.v, RTy::I64, false);
                 let b = self.stmts(body, env, ret, loops + 1)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                check_outer_linear_unchanged(&before, env, l, c)?;
+                *env = before;
                 Ok(HS::For {
                     var: var.v.clone(),
                     lo: tlo,
@@ -2109,7 +2375,17 @@ impl Hk {
                 }
                 Ok(HS::Return(te))
             }
-            Stmt::Expr(e) => Ok(HS::Expr(self.expr(e, env, loops)?)),
+            Stmt::Expr(e) => {
+                let te = self.expr(e, env, loops)?;
+                if is_linear(&te.ty) {
+                    return diag(
+                        "linear value must be moved, returned, or stored — not dropped",
+                        e.line,
+                        e.col,
+                    );
+                }
+                Ok(HS::Expr(te))
+            }
             // `uncall f(args);` — statement position: dispatch the
             // inverse program and discard the result (Janus `uncall`).
             Stmt::Uncall { name, args } => {
@@ -2169,12 +2445,17 @@ impl Hk {
                     then: vec![HS::Expr(die)],
                     els: Vec::new(),
                 };
+                let before = env.clone();
                 env.push(HashMap::new());
                 let mut t = self.stmts(then, env, ret, loops)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                let then_env = env.clone();
+                *env = before.clone();
                 env.push(HashMap::new());
                 let mut e = self.stmts(els, env, ret, loops)?;
-                env.pop();
+                pop_scope_checked(env, l, c)?;
+                let else_env = env.clone();
+                merge_if_linear(&before, &then_env, &else_env, env, l, c)?;
                 t.push(check_then);
                 e.push(check_els);
                 Ok(HS::If {
@@ -2211,7 +2492,14 @@ impl Hk {
                 };
                 for (n, e) in [(&lname, left), (&rname, right)] {
                     match lookup(env, n) {
-                        Some((_, true)) => {}
+                        Some(b) if b.mutable && !is_linear(&b.ty) && !b.moved => {}
+                        Some(b) if is_linear(&b.ty) => {
+                            return diag(
+                                format!("linear values are move-only — `<=>` cannot swap `{n}`"),
+                                e.line,
+                                e.col,
+                            )
+                        }
                         _ => {
                             return diag(
                                 format!("`<=>` needs mutable vars — `{n}` is not one"),
@@ -2222,8 +2510,8 @@ impl Hk {
                     }
                 }
                 let tmp = format!("__swap_{}_{}", l, c);
-                let lty = lookup(env, &lname).map(|(t, _)| t.clone()).unwrap();
-                let rty = lookup(env, &rname).map(|(t, _)| t.clone()).unwrap();
+                let lty = lookup(env, &lname).map(|b| b.ty.clone()).unwrap();
+                let rty = lookup(env, &rname).map(|b| b.ty.clone()).unwrap();
                 if lty != rty {
                     return diag(
                         format!(
@@ -2594,7 +2882,14 @@ pub(crate) fn check(
         let mut args = Vec::new();
         for (an, aty) in &f.args {
             let rt = hk.resolve(&aty.v, aty.line, aty.col)?;
-            env[0].insert(an.v.clone(), (rt.clone(), false));
+            env[0].insert(
+                an.v.clone(),
+                HBind {
+                    ty: rt.clone(),
+                    mutable: false,
+                    moved: false,
+                },
+            );
             args.push((an.v.clone(), rt));
         }
         let ret = match &f.ret {
@@ -2621,6 +2916,7 @@ pub(crate) fn check(
             }
         }
         let body = hk.stmts(&decl.v.body, &mut env, &ret, 0)?;
+        check_linear_consumed(&env, decl.line, decl.col)?;
         if ret != RTy::Unit && !definitely_returns(&body) {
             return diag(
                 format!(

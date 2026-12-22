@@ -197,7 +197,7 @@ impl<'a> FnGen<'a> {
     fn emit_val_to_str(&mut self, ty: &RTy) -> Result<(), String> {
         match ty {
             RTy::Str => Ok(()),
-            RTy::I64 | RTy::Token => {
+            RTy::I64 | RTy::Token | RTy::Qubit | RTy::QReg(_) => {
                 self.call(FN_I64_TO_STR);
                 Ok(())
             }
@@ -578,6 +578,52 @@ impl<'a> FnGen<'a> {
                     }
                     "self_token" => {
                         self.i64_const(1);
+                    }
+                    // Linear quantum natives lower to i64 handle moves.
+                    // The WasmCage ABI carries the handle; gate semantics
+                    // stay in the quantum stratum, while ownership and
+                    // move order are preserved in the lowered module.
+                    "ancilla" => {
+                        self.i64_const(0);
+                    }
+                    "uncompute" => {
+                        self.expr(&args[0])?;
+                        self.code.push(0x1a); // drop
+                        self.i64_const(0);
+                    }
+                    "measure" => {
+                        self.expr(&args[0])?;
+                        self.code.push(0x1a); // drop consumed qubit
+                        self.i64_const(0);
+                    }
+                    "x" | "h" | "z" | "s" | "sdg" | "t" | "tdg" | "qreg_x" | "qreg_h"
+                    | "qreg_z" | "qreg_s" | "qreg_sdg" | "qreg_t" | "qreg_tdg" => {
+                        self.expr(&args[0])?;
+                    }
+                    "cx" => {
+                        let a = self.tmp();
+                        self.expr(&args[0])?;
+                        self.local_set(a);
+                        self.expr(&args[1])?;
+                        self.code.push(0x1a); // drop consumed target handle
+                        self.local_get(a);
+                    }
+                    "qreg_cx" => {
+                        let r = self.tmp();
+                        self.expr(&args[0])?;
+                        self.local_set(r);
+                        self.expr(&args[1])?;
+                        self.code.push(0x1a);
+                        self.expr(&args[2])?;
+                        self.code.push(0x1a);
+                        self.local_get(r);
+                    }
+                    "qreg_measure" => {
+                        self.expr(&args[0])?;
+                        self.code.push(0x1a);
+                        self.expr(&args[1])?;
+                        self.code.push(0x1a);
+                        self.i64_const(0);
                     }
                     other => {
                         return Err(format!("wasm: native `{other}` not available in WasmCage"))
@@ -1134,7 +1180,7 @@ pub fn emit_wasm(h: &HProgram) -> Result<Vec<u8>, String> {
             leb_u32(FN_WRITE_STR, &mut run_code);
             run_code.push(0x1a);
         }
-        RTy::I64 | RTy::Bool | RTy::Token => {
+        RTy::I64 | RTy::Bool | RTy::Token | RTy::Qubit | RTy::QReg(_) => {
             run_code.push(0x10);
             leb_u32(FN_I64_TO_STR, &mut run_code);
             run_code.push(0x10);

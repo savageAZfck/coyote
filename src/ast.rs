@@ -97,6 +97,10 @@ pub enum HTy {
     /// `peer` — a treaty-bound handle to another organism. Opaque,
     /// unordered, non-arithmetic; created by extern, checked by treaty.
     Peer,
+    /// Linear move-only single qubit.
+    Qubit,
+    /// Linear move-only fixed-width qubit register.
+    QReg(usize),
     /// `det T` — determinism-qualified param type: a value with `stoch`
     /// provenance may not enter a `det` param. Transparent for type
     /// identity — the qualifier is a flow contract, not a new type.

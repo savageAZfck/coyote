@@ -192,6 +192,10 @@ pub enum Val {
     /// treaty-bound peer handle — index into the distribution's peer
     /// table (coyote-apple `peer_*` externs).
     Peer(u32),
+    /// linear single-qubit handle
+    Qubit(u64),
+    /// linear fixed-width qubit-register handle and width
+    QReg(u64, usize),
 }
 
 impl Val {
@@ -868,6 +872,8 @@ pub struct Vm {
     extern_fns: HashMap<String, ExternCb>,
     witness: Vec<Wit>,
     rng: u64,
+    /// next fresh linear quantum handle
+    q_next: u64,
     sha: String,
     halted: bool,
     result: Option<Val>,
@@ -994,6 +1000,7 @@ impl Vm {
             extern_fns: HashMap::new(),
             witness: Vec::new(),
             rng: seed,
+            q_next: 1,
             sha: sha.to_string(),
             halted: false,
             result: None,
@@ -2687,6 +2694,8 @@ impl Vm {
             Val::Ane(_) => "ane",
             Val::Tok { .. } => "token",
             Val::Peer(_) => "peer",
+            Val::Qubit(_) => "Qubit",
+            Val::QReg(_, _) => "QReg",
         }
     }
 
@@ -2763,6 +2772,8 @@ impl Vm {
             Val::Ane(i) => format!("<ane {}>", self.progs[*i as usize].name),
             Val::Tok { id, epoch } => format!("token#{id:016x}:e{epoch}"),
             Val::Peer(h) => format!("<peer#{h}>"),
+            Val::Qubit(h) => format!("<qubit#{h}>"),
+            Val::QReg(h, n) => format!("<qreg#{h}:{n}>"),
         }
     }
 
@@ -3797,6 +3808,70 @@ impl Vm {
                 };
                 Ok(Val::I(r))
             }
+            "ancilla" => {
+                let h = self.q_next;
+                self.q_next += 1;
+                Ok(Val::Qubit(h))
+            }
+            "uncompute" => match &args[0] {
+                Val::Qubit(_) => Ok(Val::Unit),
+                v => Err(format!("uncompute expects Qubit, found {}", self.kind(v))),
+            },
+            "measure" => match &args[0] {
+                Val::Qubit(_) => Ok(Val::I(0)),
+                v => Err(format!("measure expects Qubit, found {}", self.kind(v))),
+            },
+            "x" | "h" | "z" | "s" | "sdg" | "t" | "tdg" => match &args[0] {
+                Val::Qubit(h) => Ok(Val::Qubit(*h)),
+                v => Err(format!(
+                    "{} expects Qubit, found {}",
+                    NATIVE_NAMES[ni as usize],
+                    self.kind(v)
+                )),
+            },
+            "cx" => match (&args[0], &args[1]) {
+                (Val::Qubit(_), Val::Qubit(_)) => {
+                    let h = self.q_next;
+                    self.q_next += 1;
+                    Ok(Val::QReg(h, 2))
+                }
+                _ => Err("cx expects two Qubit values".into()),
+            },
+            "qreg_x" | "qreg_h" | "qreg_z" | "qreg_s" | "qreg_sdg" | "qreg_t" | "qreg_tdg" => {
+                match &args[0] {
+                    Val::QReg(h, n) => Ok(Val::QReg(*h, *n)),
+                    v => Err(format!(
+                        "{} expects QReg, found {}",
+                        NATIVE_NAMES[ni as usize],
+                        self.kind(v)
+                    )),
+                }
+            }
+            "qreg_cx" => match (&args[0], &args[1], &args[2]) {
+                (Val::QReg(h, n), Val::I(c), Val::I(t)) => {
+                    if *c < 0 || *c >= *n as i64 || *t < 0 || *t >= *n as i64 {
+                        return Err(format!(
+                            "qreg_cx index out of bounds for QReg<{n}>",
+                        ));
+                    }
+                    if c == t {
+                        return Err("qreg_cx control and target must differ".into());
+                    }
+                    Ok(Val::QReg(*h, *n))
+                }
+                _ => Err("qreg_cx expects (QReg<N>, i64, i64)".into()),
+            },
+            "qreg_measure" => match (&args[0], &args[1]) {
+                (Val::QReg(_, n), Val::I(i)) => {
+                    if *i < 0 || *i >= *n as i64 {
+                        return Err(format!(
+                            "qreg_measure index out of bounds for QReg<{n}>"
+                        ));
+                    }
+                    Ok(Val::I(0))
+                }
+                _ => Err("qreg_measure expects (QReg<N>, i64)".into()),
+            },
             other => Err(format!("unimplemented native {other}")),
         }
     }
@@ -4029,6 +4104,15 @@ fn snap_val(
             out.push(11);
             out.extend_from_slice(&h.to_le_bytes());
         }
+        Val::Qubit(h) => {
+            out.push(12);
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        Val::QReg(h, n) => {
+            out.push(13);
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&(*n as u64).to_le_bytes());
+        }
         Val::I(i) => {
             out.push(1);
             out.extend_from_slice(&i.to_le_bytes());
@@ -4223,6 +4307,15 @@ fn unsnap_val(
             // dead handle until peer_connect re-treaties it.
             let h = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
             (Val::Peer(h), p + 4)
+        }
+        12 => {
+            let (h, np) = take64(p)?;
+            (Val::Qubit(h), np)
+        }
+        13 => {
+            let (h, np) = take64(p)?;
+            let (n, np2) = take64(np)?;
+            (Val::QReg(h, n as usize), np2)
         }
         t => return Err(format!("snap: bad val tag {t}")),
     })
