@@ -9,9 +9,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    AssignOp, BinOp, Decl, DType, Expr, Fn, HFn, HTy, Index, Program, Sp, Stmt, Target, UnOp,
+    sp, AssignOp, BinOp, Decl, DType, Expr, Fn, HFn, HTy, Index, Pat, Program, Sp, Stmt, Target,
+    UnOp,
 };
-use crate::{diag, CResult};
+use crate::{diag, CResult, Diag};
 
 /// reversible update ops — each is bijective in the LHS for fixed RHS.
 fn rev_op(op: AssignOp) -> bool {
@@ -38,7 +39,16 @@ enum Bind {
     Let,
     /// `var` — mutable cell; may only change via reversible updates.
     Var,
+    /// bounded loop counter — a mutable local whose deterministic trip
+    /// count is statically known (constant init/step/bound). It is not part
+    /// of the returned state; the inverse replays the trip count backward.
+    Counter,
 }
+
+/// Maximum trip count admitted for a reversible loop. The old 65_536
+/// cutoff was arbitrary; proofs unroll bounded loops and the emitter has
+/// an explicit work bound, so the language cap is now one million trips.
+pub const MAX_REV_LOOP_TRIPS: i64 = 1_000_000;
 
 /// --- i64 tensor rung: statically lowerable expression class -------------
 ///
@@ -159,6 +169,21 @@ fn i64_stmts_ok(stmts: &[Sp<Stmt>], params: &HashSet<String>) -> CResult<()> {
                 i64_stmts_ok(then, params)?;
                 i64_stmts_ok(els, params)?;
             }
+            Stmt::For { lo, hi, body, .. } => {
+                i64_expr_ok(lo, params)?;
+                i64_expr_ok(hi, params)?;
+                i64_stmts_ok(body, params)?;
+            }
+            Stmt::While { cond, body } => {
+                i64_expr_ok(cond, params)?;
+                i64_stmts_ok(body, params)?;
+            }
+            Stmt::Match { expr, arms } => {
+                i64_expr_ok(expr, params)?;
+                for (_, body) in arms {
+                    i64_stmts_ok(body, params)?;
+                }
+            }
             _ => {}
         }
     }
@@ -195,15 +220,19 @@ pub fn check(p: &Program) -> CResult<()> {
             }
         }
     }
-    // struct table: name → field names in decl order — `rev host fn`
-    // struct-state checks need it for the var↔field bijection.
-    let structs: HashMap<String, Vec<String>> = p
+    // struct table: name → (field name, field type) in decl order —
+    // `rev host fn` struct-state checks need it for the var↔field
+    // bijection and for checking struct-state composition.
+    let structs: HashMap<String, Vec<(String, HTy)>> = p
         .decls
         .iter()
         .filter_map(|d| match d {
             Decl::Struct { name, fields, .. } => Some((
                 name.v.clone(),
-                fields.iter().map(|(n, _)| n.v.clone()).collect(),
+                fields
+                    .iter()
+                    .map(|(n, t)| (n.v.clone(), t.v.clone()))
+                    .collect(),
             )),
             _ => None,
         })
@@ -279,7 +308,7 @@ fn fn_pos(f: &Fn) -> (usize, usize) {
     }
 }
 
-fn const_int(e: &Sp<Expr>) -> Option<i64> {
+pub fn const_int(e: &Sp<Expr>) -> Option<i64> {
     match &e.v {
         Expr::Int(n) => Some(*n),
         Expr::Unary(UnOp::Neg, a) => const_int(a).map(|v| -v),
@@ -289,6 +318,216 @@ fn const_int(e: &Sp<Expr>) -> Option<i64> {
         Expr::Bin(BinOp::Mul, a, b) => const_int(a)?.checked_mul(const_int(b)?),
         _ => None,
     }
+}
+
+/// Comparison operator in a bounded loop condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+fn flip_cmp(c: LoopCmp) -> LoopCmp {
+    match c {
+        LoopCmp::Lt => LoopCmp::Gt,
+        LoopCmp::Le => LoopCmp::Ge,
+        LoopCmp::Gt => LoopCmp::Lt,
+        LoopCmp::Ge => LoopCmp::Le,
+        LoopCmp::Eq | LoopCmp::Ne => c,
+    }
+}
+
+fn eval_cmp(c: LoopCmp, a: i64, b: i64) -> bool {
+    match c {
+        LoopCmp::Lt => a < b,
+        LoopCmp::Le => a <= b,
+        LoopCmp::Gt => a > b,
+        LoopCmp::Ge => a >= b,
+        LoopCmp::Eq => a == b,
+        LoopCmp::Ne => a != b,
+    }
+}
+
+/// Recognise a bounded loop condition `counter <op> constant` (or the
+/// flipped form) and return the counter name, comparison and bound.
+pub fn loop_condition(cond: &Sp<Expr>) -> Option<(String, LoopCmp, i64)> {
+    let Expr::Bin(op, a, b) = &cond.v else {
+        return None;
+    };
+    let cmp = match op {
+        BinOp::Lt => LoopCmp::Lt,
+        BinOp::Le => LoopCmp::Le,
+        BinOp::Gt => LoopCmp::Gt,
+        BinOp::Ge => LoopCmp::Ge,
+        BinOp::Eq => LoopCmp::Eq,
+        BinOp::Ne => LoopCmp::Ne,
+        _ => return None,
+    };
+    match (&a.v, &b.v) {
+        (Expr::Ident(n), _) => {
+            let bound = const_int(b)?;
+            Some((n.clone(), cmp, bound))
+        }
+        (_, Expr::Ident(n)) => {
+            let bound = const_int(a)?;
+            Some((n.clone(), flip_cmp(cmp), bound))
+        }
+        _ => None,
+    }
+}
+
+/// Find the single loop-counter update in a `while` body. The update
+/// must be `counter += <literal>` or `counter -= <literal>` and the body
+/// must contain exactly one update to that counter, at the end, so the
+/// state updates run with a well-defined counter time-slice.
+pub fn loop_counter_step(
+    body: &[Sp<Stmt>],
+    counter: &str,
+) -> Result<(i64, usize), String> {
+    let mut found: Option<(i64, usize)> = None;
+    for (i, s) in body.iter().enumerate() {
+        if let Stmt::Assign { name, op, expr } = &s.v {
+            if name.v == counter {
+                if found.is_some() {
+                    return Err(format!(
+                        "loop counter `{counter}` is updated more than once in the loop body"
+                    ));
+                }
+                let step = match (&expr.v, op) {
+                    (Expr::Int(k), AssignOp::Add) => *k,
+                    (Expr::Int(k), AssignOp::Sub) => -*k,
+                    _ => {
+                        return Err(format!(
+                            "loop counter `{counter}` needs a literal `+= k` or `-= k` step"
+                        ))
+                    }
+                };
+                if step == 0 {
+                    return Err(format!("loop counter `{counter}` has a zero step"));
+                }
+                found = Some((step, i));
+            }
+        }
+    }
+    let Some((step, idx)) = found else {
+        return Err(format!("loop condition reads `{counter}` but the body never updates it"));
+    };
+    if idx + 1 != body.len() {
+        return Err(format!(
+            "loop counter `{counter}` update must be the last statement of the loop body"
+        ));
+    }
+    Ok((step, idx))
+}
+
+/// Expand a context-dispatched `match` into nested dual-branch `RevIf`s.
+/// Only literal arms (int/bool) and a final wildcard are accepted here;
+/// this is the exact form both the gate emitter and the reference
+/// lowering use. Returns `None` for patterns outside that subset.
+///
+/// The generated assertions are the dispatch predicates themselves, which
+/// are context-only (checked by `revck`), so each nested `fi` is a valid
+/// reversible test with no state-dependent assertion.
+pub fn expand_match_to_revif(
+    scrut: &Sp<Expr>,
+    arms: &[(Pat, Vec<Sp<Stmt>>)],
+    l: usize,
+    c: usize,
+) -> Option<Stmt> {
+    if arms.is_empty() {
+        return None;
+    }
+    let (last_pat, last_body) = arms.last()?;
+    let is_wild = |p: &Pat| matches!(p, Pat::Wildcard(..));
+    if !is_wild(last_pat) {
+        return None;
+    }
+    let mut acc: Vec<Sp<Stmt>> = last_body.clone();
+    for (pat, body) in arms[..arms.len() - 1].iter().rev() {
+        let mut lits: Vec<Sp<Expr>> = Vec::new();
+        fn collect_lits(p: &Pat, out: &mut Vec<Sp<Expr>>) -> bool {
+            match p {
+                Pat::LitInt(n) => {
+                    out.push(sp(Expr::Int(*n), 0, 0));
+                    true
+                }
+                Pat::LitBool(b) => {
+                    out.push(sp(Expr::Bool(*b), 0, 0));
+                    true
+                }
+                Pat::Or(ps) => ps.iter().all(|q| collect_lits(q, out)),
+                _ => false,
+            }
+        }
+        if lits.is_empty() && !collect_lits(pat, &mut lits) {
+            return None;
+        }
+        let mut cond: Option<Sp<Expr>> = None;
+        for lit in lits {
+            let eq = sp(
+                Expr::Bin(BinOp::Eq, Box::new(scrut.clone()), Box::new(lit)),
+                l,
+                c,
+            );
+            cond = Some(match cond {
+                Some(prev) => sp(Expr::Bin(BinOp::Or, Box::new(prev), Box::new(eq)), l, c),
+                None => eq,
+            });
+        }
+        let test = cond?;
+        let els = acc.clone();
+        let fi = Stmt::RevIf {
+            test: test.clone(),
+            assertion: test,
+            then: body.clone(),
+            els,
+        };
+        acc = vec![sp(fi, l, c)];
+    }
+    let mut stmts = acc;
+    if stmts.len() == 1 {
+        Some(stmts.remove(0).v)
+    } else if arms.len() == 1 {
+        // A single wildcard arm with a multi-statement body is just the body
+        // wrapped in a trivial dual conditional (ensures a Stmt result).
+        Some(Stmt::RevIf {
+            test: sp(Expr::Bool(true), l, c),
+            assertion: sp(Expr::Bool(true), l, c),
+            then: stmts,
+            els: vec![sp(Stmt::Expr(sp(Expr::Bool(true), l, c)), l, c)],
+        })
+    } else {
+        None
+    }
+}
+
+/// Compute the exact trip count of a bounded `while` loop for a constant
+/// initial counter value and step. Returns `(trips, final_counter)`.
+pub fn loop_trips(
+    cmp: LoopCmp,
+    init: i64,
+    bound: i64,
+    step: i64,
+) -> Result<(usize, i64), String> {
+    if step == 0 {
+        return Err("loop step is zero".into());
+    }
+    let mut cur = init;
+    let mut trips: usize = 0;
+    while eval_cmp(cmp, cur, bound) {
+        trips += 1;
+        if trips as i64 > MAX_REV_LOOP_TRIPS {
+            return Err(format!(
+                "loop trip count exceeds the bounded fragment limit ({MAX_REV_LOOP_TRIPS})"
+            ));
+        }
+        cur = cur.checked_add(step).ok_or_else(|| "loop counter overflow".to_string())?;
+    }
+    Ok((trips, cur))
 }
 
 /// Static tensor shape and index checks for tensor `rev fn`s. The shape
@@ -515,8 +754,11 @@ fn check_fn(
             )
         }
     }
-    // exactly one var, seeded by identity from the state arg
+    // exactly one state var, seeded by identity from the state arg.
+    // Additional mutable locals are allowed only as bounded loop counters
+    // with a literal initial value (the inverse replays them statically).
     let mut var_name: Option<String> = None;
+    let mut counters: HashSet<String> = HashSet::new();
     for s in &f.body {
         if let Stmt::Let {
             name,
@@ -526,24 +768,27 @@ fn check_fn(
         } = &s.v
         {
             if *mutable {
-                if var_name.is_some() {
-                    return diag(
-                        "`rev fn` v1 supports a single state thread — one `var`",
-                        s.line,
-                        s.col,
-                    );
-                }
-                if !matches!(&expr.v, Expr::Ident(n) if *n == state_arg) {
+                if matches!(&expr.v, Expr::Ident(n) if *n == state_arg) {
+                    if var_name.is_some() {
+                        return diag(
+                            "`rev fn` v1 supports a single state thread — one state state `var`",
+                            s.line,
+                            s.col,
+                        );
+                    }
+                    var_name = Some(name.v.clone());
+                } else if const_int(expr).is_some() && state_arg != name.v && counters.insert(name.v.clone()) {
+                    // bounded loop counter — not part of the returned state
+                } else {
                     return diag(
                         format!(
-                            "state var must init as `var {} = {state_arg}` — the inverse re-seeds from the output",
+                            "mutable local `{}` is not the state thread or a constant loop counter",
                             name.v
                         ),
                         expr.line,
                         expr.col,
                     );
                 }
-                var_name = Some(name.v.clone());
             }
         }
     }
@@ -575,8 +820,21 @@ fn check_fn(
                     }
                 }
             }
-            Stmt::Assign { name, expr, .. } => {
-                if name.v != vname {
+            Stmt::Assign { name, op, expr } => {
+                if counters.contains(&name.v) {
+                    if !matches!(op, AssignOp::Add | AssignOp::Sub)
+                        || const_int(expr).is_none()
+                    {
+                        return diag(
+                            format!(
+                                "loop counter `{}` only supports a literal `+= k` / `-= k` step",
+                                name.v
+                            ),
+                            name.line,
+                            name.col,
+                        );
+                    }
+                } else if name.v != vname {
                     return diag(
                         format!(
                             "`rev fn` v1: updates must target `{vname}` — the single state thread"
@@ -584,15 +842,16 @@ fn check_fn(
                         name.line,
                         name.col,
                     );
-                }
-                let mut fv = HashSet::new();
-                free_vars(expr, &mut fv);
-                if fv.contains(&state_arg) {
-                    return diag(
-                        "update RHS may not read the state arg — in the inverse it is the output, not an input",
-                        name.line,
-                        name.col,
-                    );
+                } else {
+                    let mut fv = HashSet::new();
+                    free_vars(expr, &mut fv);
+                    if fv.contains(&state_arg) {
+                        return diag(
+                            "update RHS may not read the state arg — in the inverse it is the output, not an input",
+                            name.line,
+                            name.col,
+                        );
+                    }
                 }
             }
             Stmt::Swap { .. } => {
@@ -623,8 +882,24 @@ fn check_fn(
     for (n, _) in &f.args {
         env.insert(n.v.clone(), Bind::Param);
     }
+    let mut counter_vals: HashMap<String, i64> = HashMap::new();
     for s in &f.body {
-        stmt(s, &mut env, fns)?;
+        if let Stmt::Let {
+            name,
+            mutable: true,
+            expr,
+            ..
+        } = &s.v
+        {
+            if counters.contains(&name.v) {
+                if let Some(v) = const_int(expr) {
+                    counter_vals.insert(name.v.clone(), v);
+                }
+            }
+        }
+    }
+    for s in &f.body {
+        stmt(s, &mut env, fns, 0, &counters, &counter_vals, &state_arg)?;
     }
     Ok(())
 }
@@ -633,6 +908,10 @@ fn stmt(
     s: &Sp<Stmt>,
     env: &mut HashMap<String, Bind>,
     fns: &HashMap<&str, (Target, usize)>,
+    loop_depth: usize,
+    counters: &HashSet<String>,
+    counter_vals: &HashMap<String, i64>,
+    state_arg: &str,
 ) -> CResult<()> {
     match &s.v {
         Stmt::Let {
@@ -649,14 +928,35 @@ fn stmt(
                 );
             }
             expr_ok(expr)?;
-            env.insert(
-                name.v.clone(),
-                if *mutable { Bind::Var } else { Bind::Let },
-            );
+            let bind = if *mutable {
+                if counters.contains(&name.v) {
+                    Bind::Counter
+                } else {
+                    Bind::Var
+                }
+            } else {
+                Bind::Let
+            };
+            env.insert(name.v.clone(), bind);
             Ok(())
         }
         Stmt::Assign { name, op, expr } => {
             match env.get(&name.v) {
+                Some(Bind::Counter) => {
+                    if !matches!(op, AssignOp::Add | AssignOp::Sub)
+                        || const_int(expr).is_none()
+                    {
+                        return diag(
+                            format!(
+                                "loop counter `{}` only supports a literal `+= k` / `-= k` step",
+                                name.v
+                            ),
+                            name.line,
+                            name.col,
+                        );
+                    }
+                    return Ok(());
+                }
                 Some(Bind::Var) => {}
                 Some(_) => {
                     return diag(
@@ -748,11 +1048,11 @@ fn stmt(
             // new bindings inside a branch do not escape the merge.
             let mut tenv = env.clone();
             for st in then {
-                stmt(st, &mut tenv, fns)?;
+                stmt(st, &mut tenv, fns, loop_depth, counters, counter_vals, state_arg)?;
             }
             let mut eenv = env.clone();
             for st in els {
-                stmt(st, &mut eenv, fns)?;
+                stmt(st, &mut eenv, fns, loop_depth, counters, counter_vals, state_arg)?;
             }
             Ok(())
         }
@@ -788,18 +1088,119 @@ fn stmt(
             s.line,
             s.col,
         ),
-        Stmt::Match { .. } => diag(
-            "`match` is not reversible — encode the dispatch with `if .. fi`",
-            s.line,
-            s.col,
-        ),
-        Stmt::While { .. } | Stmt::For { .. } => diag(
-            "loops are not yet reversible in `rev fn` — the `from..do..loop..until` form lands with host-stratum rev support",
-            s.line,
-            s.col,
-        ),
+        Stmt::Match { expr, arms } => {
+            expr_ok(expr)?;
+            // A match is reversible when its dispatch value is independent
+            // of the state thread: the same arm is selected in forward and
+            // inverse execution for fixed context. Each arm body must itself
+            // be reversible. A wildcard (or exhaustive arms) is required so
+            // the dispatch has no undefined fall-through.
+            let mut fv = HashSet::new();
+            free_vars(expr, &mut fv);
+            let touches_state = fv.contains(state_arg)
+                || env
+                    .iter()
+                    .any(|(n, b)| matches!(b, Bind::Var) && fv.contains(n));
+            if touches_state {
+                return diag(
+                    "`match` in `rev fn` must dispatch on context, not the mutable state thread",
+                    s.line,
+                    s.col,
+                );
+            }
+            let has_wild = arms.iter().any(|(p, _)| matches!(p, Pat::Wildcard(..)));
+            if arms.is_empty() || !has_wild {
+                return diag(
+                    "`match` in `rev fn` needs a wildcard arm (or exhaustive dispatch) so the inverse is total",
+                    s.line,
+                    s.col,
+                );
+            }
+            for (_, body) in arms {
+                let mut benv = env.clone();
+                for st in body {
+                    stmt(st, &mut benv, fns, loop_depth, counters, counter_vals, state_arg)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::For { var, lo, hi, body } => {
+            expr_ok(lo)?;
+            expr_ok(hi)?;
+            let (Some(a), Some(b)) = (const_int(lo), const_int(hi)) else {
+                return diag(
+                    "`for` in `rev fn` needs compile-time constant bounds",
+                    s.line,
+                    s.col,
+                );
+            };
+            if b < a {
+                return diag("`for` bounds are empty or reversed (hi < lo)", s.line, s.col);
+            }
+            if b - a > MAX_REV_LOOP_TRIPS {
+                return diag(
+                    format!("`for` trip count exceeds the bounded fragment limit ({MAX_REV_LOOP_TRIPS})"),
+                    s.line,
+                    s.col,
+                );
+            }
+            if env.contains_key(&var.v) || var.v == state_arg {
+                return diag(
+                    format!("loop variable `{}` shadows an existing binding", var.v),
+                    var.line,
+                    var.col,
+                );
+            }
+            let mut benv = env.clone();
+            benv.insert(var.v.clone(), Bind::Let);
+            for st in body {
+                stmt(st, &mut benv, fns, loop_depth + 1, counters, counter_vals, state_arg)?;
+            }
+            Ok(())
+        }
+        Stmt::While { cond, body } => {
+            expr_ok(cond)?;
+            let Some((counter, cmp, bound)) = loop_condition(cond) else {
+                return diag(
+                    "`while` in `rev fn` needs a bounded counter condition `i < constant`",
+                    s.line,
+                    s.col,
+                );
+            };
+            if env.get(&counter) != Some(&Bind::Counter) {
+                return diag(
+                    format!("`while` counter `{counter}` must be a `var` declared with a constant initializer"),
+                    cond.line,
+                    cond.col,
+                );
+            }
+            let Some(init) = counter_vals.get(&counter).copied() else {
+                return diag(
+                    format!("`while` counter `{counter}` has no constant initializer"),
+                    cond.line,
+                    cond.col,
+                );
+            };
+            let (step, _) = loop_counter_step(body, &counter).map_err(|e| Diag {
+                msg: e,
+                line: s.line,
+                col: s.col,
+            })?;
+            loop_trips(cmp, init, bound, step).map_err(|e| Diag {
+                msg: e,
+                line: s.line,
+                col: s.col,
+            })?;
+            let mut benv = env.clone();
+            if !body.is_empty() {
+                for st in &body[..body.len() - 1] {
+                    stmt(st, &mut benv, fns, loop_depth + 1, counters, counter_vals, state_arg)?;
+                }
+            }
+            Ok(())
+        }
         Stmt::Break | Stmt::Continue => diag(
-            "`break`/`continue` are unreachable in `rev fn`",
+            "`break`/`continue` make loop exit data-dependent; use a bounded counter loop with `if .. else .. fi` instead",
             s.line,
             s.col,
         ),
@@ -1029,6 +1430,8 @@ struct HRev {
     vars: HashSet<String>,
     /// var name → state field it was seeded from ("" for scalar state)
     var_field: HashMap<String, String>,
+    /// var name → host type of the state cell (scalar or nested struct)
+    var_ty: HashMap<String, HTy>,
     /// scalar-state var name — `return <v>` tail
     scalar_var: Option<String>,
     /// struct-state name + decl-order field names — `return S{..}` tail
@@ -1038,15 +1441,15 @@ struct HRev {
 
 /// field names of a declared struct, in declaration order.
 fn struct_fields(
-    structs: &HashMap<String, Vec<String>>,
+    structs: &HashMap<String, Vec<(String, HTy)>>,
     name: &str,
 ) -> Option<Vec<String>> {
-    structs.get(name).cloned()
+    structs.get(name).map(|fs| fs.iter().map(|(n, _)| n.clone()).collect())
 }
 
 fn check_hfn(
     f: &HFn,
-    structs: &HashMap<String, Vec<String>>,
+    structs: &HashMap<String, Vec<(String, HTy)>>,
     hrev: &HashMap<&str, &HFn>,
 ) -> CResult<()> {
     if f.args.is_empty() {
@@ -1074,6 +1477,7 @@ fn check_hfn(
         state_arg: state_arg.clone(),
         vars: HashSet::new(),
         var_field: HashMap::new(),
+        var_ty: HashMap::new(),
         scalar_var: None,
         struct_name: None,
         struct_fields: Vec::new(),
@@ -1096,9 +1500,14 @@ fn check_hfn(
         cx.struct_fields = fields.clone();
 
         // every mutable top-level let must seed `var x = st.<field>`
-        // for a distinct field; coverage must be total.
+        // for a distinct field; coverage must be total. A constant-
+        // initialized mutable local is a bounded loop counter, not state.
         let mut used: HashMap<String, String> = HashMap::new(); // var -> field
         let mut field_vars: HashMap<String, String> = HashMap::new(); // field -> var
+        let field_types: HashMap<String, HTy> = structs
+            .get(sname)
+            .map(|fs| fs.iter().cloned().collect())
+            .unwrap_or_default();
         for s in &f.body {
             if let Stmt::Let {
                 name,
@@ -1114,14 +1523,17 @@ fn check_hfn(
                         fname.v.clone()
                     }
                     _ => {
+                        if const_int(expr).is_some() {
+                            continue; // bounded loop counter
+                        }
                         return diag(
                             format!(
-                                "state vars on struct state must init as `var {} = {state_arg}.<field>`",
+                                "state vars on struct state must init as `var {} = {state_arg}.<field>` or a constant loop counter",
                                 name.v
                             ),
                             expr.line,
                             expr.col,
-                        )
+                        );
                     }
                 };
                 if !fields.contains(&field) {
@@ -1141,7 +1553,10 @@ fn check_hfn(
                 used.insert(name.v.clone(), field.clone());
                 field_vars.insert(field.clone(), name.v.clone());
                 cx.vars.insert(name.v.clone());
-                cx.var_field.insert(name.v.clone(), field);
+                cx.var_field.insert(name.v.clone(), field.clone());
+                if let Some(ty) = field_types.get(&field) {
+                    cx.var_ty.insert(name.v.clone(), ty.clone());
+                }
             }
         }
         if cx.vars.len() != fields.len() {
@@ -1157,7 +1572,8 @@ fn check_hfn(
             );
         }
     } else {
-        // scalar state — exactly one var seeded `var v = state`
+        // scalar state — exactly one var seeded `var v = state`; a
+        // constant-initialized mutable local is a bounded loop counter.
         let mut var_name: Option<String> = None;
         for s in &f.body {
             if let Stmt::Let {
@@ -1168,24 +1584,27 @@ fn check_hfn(
             } = &s.v
             {
                 if *mutable {
-                    if var_name.is_some() {
-                        return diag(
-                            "scalar `rev host fn` supports a single state thread — one `var` (use a struct for multi-var state)",
-                            s.line,
-                            s.col,
-                        );
-                    }
-                    if !matches!(&expr.v, Expr::Ident(n) if *n == state_arg) {
+                    if matches!(&expr.v, Expr::Ident(n) if *n == state_arg) {
+                        if var_name.is_some() {
+                            return diag(
+                                "scalar `rev host fn` supports a single state thread — one `var` (use a struct for multi-var state)",
+                                s.line,
+                                s.col,
+                            );
+                        }
+                        var_name = Some(name.v.clone());
+                    } else if const_int(expr).is_some() {
+                        // bounded loop counter
+                    } else {
                         return diag(
                             format!(
-                                "state var must init as `var {} = {state_arg}` — the inverse re-seeds from the output",
+                                "state var must init as `var {} = {state_arg}` or a constant loop counter",
                                 name.v
                             ),
                             expr.line,
                             expr.col,
                         );
                     }
-                    var_name = Some(name.v.clone());
                 }
             }
         }
@@ -1199,7 +1618,37 @@ fn check_hfn(
         };
         cx.scalar_var = Some(vname.clone());
         cx.vars.insert(vname.clone());
+        cx.var_ty.insert(vname.clone(), f.args[0].1.v.clone());
         cx.var_field.insert(vname, String::new());
+    }
+
+    // loop counters: top-level mutable lets with constant initializers
+    // that are not state seeds. They are local scratch, not returned.
+    let mut counters: HashSet<String> = HashSet::new();
+    let mut counter_vals: HashMap<String, i64> = HashMap::new();
+    let mut counter_names: HashSet<String> = HashSet::new();
+    for s in &f.body {
+        if let Stmt::Let {
+            name,
+            mutable: true,
+            expr,
+            ..
+        } = &s.v
+        {
+            if !cx.vars.contains(&name.v) {
+                if let Some(v) = const_int(expr) {
+                    if !counter_names.insert(name.v.clone()) {
+                        return diag(
+                            format!("loop counter `{}` declared twice", name.v),
+                            name.line,
+                            name.col,
+                        );
+                    }
+                    counters.insert(name.v.clone());
+                    counter_vals.insert(name.v.clone(), v);
+                }
+            }
+        }
     }
 
     let mut env: HashMap<String, Bind> = HashMap::new();
@@ -1208,7 +1657,16 @@ fn check_hfn(
     }
     let n = f.body.len();
     for (i, s) in f.body.iter().enumerate() {
-        hstmt(s, &mut env, i + 1 == n, false, &cx, hrev)?;
+        hstmt(
+            s,
+            &mut env,
+            i + 1 == n,
+            false,
+            &cx,
+            hrev,
+            &counters,
+            &mut counter_vals,
+        )?;
     }
     Ok(())
 }
@@ -1224,6 +1682,8 @@ fn hstmt(
     in_branch: bool,
     cx: &HRev,
     hrev: &HashMap<&str, &HFn>,
+    counters: &HashSet<String>,
+    counter_vals: &mut HashMap<String, i64>,
 ) -> CResult<()> {
     match &s.v {
         Stmt::Let {
@@ -1245,8 +1705,18 @@ fn hstmt(
                         name.col,
                     );
                 }
-                // top-level mutable lets are the state seeds — validated
-                // by check_hfn's pre-scan.
+                if !cx.vars.contains(&name.v) && !counters.contains(&name.v) {
+                    return diag(
+                        format!(
+                            "mutable local `{}` is not a state seed or a constant loop counter",
+                            name.v
+                        ),
+                        name.line,
+                        name.col,
+                    );
+                }
+                // top-level mutable lets are state seeds or counters —
+                // validated by check_hfn's pre-scan.
             } else {
                 let mut fv = HashSet::new();
                 free_vars(expr, &mut fv);
@@ -1258,14 +1728,35 @@ fn hstmt(
                     );
                 }
             }
-            env.insert(
-                name.v.clone(),
-                if *mutable { Bind::Var } else { Bind::Let },
-            );
+            let bind = if *mutable {
+                if cx.vars.contains(&name.v) {
+                    Bind::Var
+                } else {
+                    Bind::Counter
+                }
+            } else {
+                Bind::Let
+            };
+            env.insert(name.v.clone(), bind);
             Ok(())
         }
         Stmt::Assign { name, op, expr } => {
             match env.get(&name.v) {
+                Some(Bind::Counter) => {
+                    if !matches!(op, AssignOp::Add | AssignOp::Sub)
+                        || const_int(expr).is_none()
+                    {
+                        return diag(
+                            format!(
+                                "loop counter `{}` only supports a literal `+= k` / `-= k` step",
+                                name.v
+                            ),
+                            name.line,
+                            name.col,
+                        );
+                    }
+                    return Ok(());
+                }
                 Some(Bind::Var) => {}
                 Some(_) => {
                     return diag(
@@ -1363,12 +1854,14 @@ fn hstmt(
             }
             // branch-local bindings don't leak — clone the env per side
             let mut tenv = env.clone();
+            let mut tcv = counter_vals.clone();
             for st in then {
-                hstmt(st, &mut tenv, false, true, cx, hrev)?;
+                hstmt(st, &mut tenv, false, true, cx, hrev, counters, &mut tcv)?;
             }
             let mut eenv = env.clone();
+            let mut ecv = counter_vals.clone();
             for st in els {
-                hstmt(st, &mut eenv, false, true, cx, hrev)?;
+                hstmt(st, &mut eenv, false, true, cx, hrev, counters, &mut ecv)?;
             }
             Ok(())
         }
@@ -1386,9 +1879,9 @@ fn hstmt(
             if hi_n < lo_n {
                 return diag("`for` bounds are empty or reversed (hi < lo)", s.line, s.col);
             }
-            if hi_n - lo_n > 4096 {
+            if hi_n - lo_n > MAX_REV_LOOP_TRIPS {
                 return diag(
-                    "`for` trip count exceeds the bounded fragment limit (4096)",
+                    format!("`for` trip count exceeds the bounded fragment limit ({MAX_REV_LOOP_TRIPS})"),
                     s.line,
                     s.col,
                 );
@@ -1403,15 +1896,86 @@ fn hstmt(
             let mut benv = env.clone();
             benv.insert(var.v.clone(), Bind::Let);
             for st in body {
-                hstmt(st, &mut benv, false, true, cx, hrev)?;
+                hstmt(st, &mut benv, false, true, cx, hrev, counters, counter_vals)?;
             }
             Ok(())
         }
-        Stmt::While { .. } => diag(
-            "`while` is unbounded — `prove` requires bounded termination; use a constant-trip `for` loop in `rev host fn`",
-            s.line,
-            s.col,
-        ),
+        Stmt::While { cond, body } => {
+            host_expr_ok(cond)?;
+            let Some((counter, cmp, bound)) = loop_condition(cond) else {
+                return diag(
+                    "`while` in `rev host fn` needs a bounded counter condition `i < constant`",
+                    s.line,
+                    s.col,
+                );
+            };
+            if env.get(&counter) != Some(&Bind::Counter) {
+                return diag(
+                    format!("`while` counter `{counter}` must be a `var` declared with a constant initializer"),
+                    cond.line,
+                    cond.col,
+                );
+            }
+            let Some(&init) = counter_vals.get(&counter) else {
+                return diag(
+                    format!("`while` counter `{counter}` has no constant initializer"),
+                    cond.line,
+                    cond.col,
+                );
+            };
+            let (step, _) = loop_counter_step(body, &counter).map_err(|e| Diag {
+                msg: e,
+                line: s.line,
+                col: s.col,
+            })?;
+            let (_, final_v) = loop_trips(cmp, init, bound, step).map_err(|e| Diag {
+                msg: e,
+                line: s.line,
+                col: s.col,
+            })?;
+            // validate the state body (the counter update is replayed by the
+            // inverse from the statically known trip count).
+            let mut benv = env.clone();
+            let mut bcv = counter_vals.clone();
+            if !body.is_empty() {
+                for st in &body[..body.len() - 1] {
+                    hstmt(st, &mut benv, false, true, cx, hrev, counters, &mut bcv)?;
+                }
+            }
+            counter_vals.insert(counter, final_v);
+            Ok(())
+        }
+        Stmt::Match { expr, arms } => {
+            host_expr_ok(expr)?;
+            let mut fv = HashSet::new();
+            free_vars(expr, &mut fv);
+            let touches_state = fv.contains(&cx.state_arg)
+                || cx.vars.iter().any(|n| fv.contains(n));
+            if touches_state {
+                return diag(
+                    "`match` in `rev host fn` must dispatch on context, not a mutable state var",
+                    s.line,
+                    s.col,
+                );
+            }
+            if arms.is_empty()
+                || !arms.iter().any(|(p, _)| matches!(p, Pat::Wildcard(..)))
+            {
+                return diag(
+                    "`match` in `rev host fn` needs a wildcard arm so the inverse is total",
+                    s.line,
+                    s.col,
+                );
+            }
+            for (_, body) in arms {
+                let mut aenv = env.clone();
+                let mut acv = counter_vals.clone();
+                for st in body {
+                    hstmt(st, &mut aenv, false, true, cx, hrev, counters, &mut acv)?;
+                }
+            }
+            Ok(())
+        }
         Stmt::Return(e) => {
             if !is_last {
                 return diag("`return` in `rev host fn` must be the last statement", s.line, s.col);
@@ -1546,7 +2110,7 @@ fn hstmt(
             s.col,
         ),
         _ => diag(
-            "irreversible statement form — `rev host fn` allows let/var updates, reversible calls, `fi`, and a final `return`",
+            "irreversible statement form — `rev host fn` allows let/var updates, reversible calls, `fi`, bounded loops, context-dispatched `match`, and a final `return`",
             s.line,
             s.col,
         ),
@@ -1593,14 +2157,43 @@ fn check_compose(
             c,
         );
     };
-    if !g.args[0].1.v.is_int_scalar() {
+    // Composition supports both scalar-state and struct-state callees.
+    // The target state cell must have exactly the callee's state type;
+    // for struct state that means the declaration order, field names and
+    // field types must agree, so the forward and inverse field packing
+    // match. Struct-state callees can be composed when the target cell is
+    // a state var of the same struct type (including a nested struct field
+    // of a larger struct-state function).
+    let callee_state_ty = &g.args[0].1.v;
+    let target_ty = cx.var_ty.get(&name.v).cloned();
+    let types_match = match (target_ty.as_ref(), callee_state_ty) {
+        (Some(a), b) if a.is_int_scalar() => {
+            a.int_bits() == b.int_bits() && b.int_bits().is_some()
+        }
+        (Some(HTy::Struct(a)), HTy::Struct(b)) => a == b,
+        _ => false,
+    };
+    if !types_match {
         return diag(
             format!(
-                "composition needs a fixed-width integer scalar state callee — `{callee_name}` has a struct state thread"
+                "composition target `{}` type is incompatible with `{callee_name}` state type {:?}",
+                name.v, callee_state_ty
             ),
             l,
             c,
         );
+    }
+    match &g.ret {
+        Some(r) if r.v == g.args[0].1.v => {}
+        _ => {
+            return diag(
+                format!(
+                    "`{callee_name}` must return its state type to be composed"
+                ),
+                l,
+                c,
+            )
+        }
     }
     if args.len() != g.args.len() {
         return diag(

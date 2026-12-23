@@ -104,32 +104,8 @@ pub fn inverse_fn(f: &Fn) -> Option<Fn> {
         }
     }
 
-    // 3. updates in reverse order with inverted ops
-    for s in f.body.iter().rev() {
-        match &s.v {
-            Stmt::Assign { name, op, expr } => {
-                body.push(sp(
-                    Stmt::Assign {
-                        name: name.clone(),
-                        op: inv_op(*op),
-                        expr: expr.clone(),
-                    },
-                    s.line,
-                    s.col,
-                ));
-            }
-            Stmt::Swap { .. } => {
-                // self-inverse — emit as-is (unreachable under v1 revck,
-                // kept for when multi-thread rev fns land)
-                body.push(s.clone());
-            }
-            Stmt::Expr(_) | Stmt::Let { .. } => {
-                // discarded expressions are pure — dropping them is
-                // exact; the var-init was replaced by the new seed.
-            }
-            _ => {}
-        }
-    }
+    // 3. updates in reverse order with inverted ops, bounded loops, match
+    inv_tensor_body(&f.body, &mut body);
 
     // 4. tail: the recovered state
     body.push(sp(Stmt::Expr(sp(Expr::Ident(vname), l, c)), l, c));
@@ -391,6 +367,15 @@ fn inv_hstmt(s: &Sp<Stmt>, out: &mut Vec<Sp<Stmt>>) {
             ));
         }
         Stmt::Swap { .. } => out.push(s.clone()), // self-inverse
+        Stmt::Match { expr, arms } => {
+            let mut iarms: Vec<(crate::ast::Pat, Vec<Sp<Stmt>>)> = Vec::with_capacity(arms.len());
+            for (p, b) in arms {
+                let mut ib: Vec<Sp<Stmt>> = Vec::new();
+                inv_hblock(b, &mut ib);
+                iarms.push((p.clone(), ib));
+            }
+            out.push(sp(Stmt::Match { expr: expr.clone(), arms: iarms }, s.line, s.col));
+        }
         Stmt::For { var, lo, hi, body } => {
             let (Expr::Int(a), Expr::Int(b)) = (&lo.v, &hi.v) else {
                 return;
@@ -492,8 +477,8 @@ pub fn inverse_hfn(
             body.push(s.clone());
         }
     }
-    // 3. reversed updates / inverted RevIfs
-    inv_hblock_tail(&f.body, &mut body);
+    // 3. reversed updates / inverted RevIfs, bounded while, context match
+    inv_host_body(&f.body, &mut body);
     // 4. return — scalar: `return v`; struct: `return S { f: var, .. }`
     let tail = match &f.args[0].1.v {
         HTy::Struct(sname) => {
@@ -545,8 +530,143 @@ pub fn inverse_hfn(
 
 /// reversed non-let statements of the top-level body — seeds and
 /// pure lets are already emitted, so skip them here.
-fn inv_hblock_tail(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
-    for s in stmts.iter().rev() {
-        inv_hstmt(s, out);
+
+/// Invert a host body while accounting for bounded loop counters and
+/// context-dispatched matches. `while` is unrolled backward with the loop
+/// counter substituted by its statically known value at each iteration;
+/// counter declarations and updates are local scratch and are not emitted.
+fn inv_host_body(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
+    struct WP {
+        counter: String,
+        init: i64,
+        step: i64,
+        trips: usize,
+        body: Vec<Sp<Stmt>>,
+    }
+    let mut cvals: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut pre: Vec<std::collections::HashMap<String, i64>> = Vec::new();
+    let mut plans: std::collections::HashMap<usize, WP> = std::collections::HashMap::new();
+    for (i, s) in stmts.iter().enumerate() {
+        pre.push(cvals.clone());
+        match &s.v {
+            Stmt::Let { name, mutable: true, expr, .. } => {
+                if let Some(v) = crate::revck::const_int(expr) {
+                    cvals.insert(name.v.clone(), v);
+                }
+            }
+            Stmt::While { cond, body } => {
+                let Some((counter, cmp, bound)) = crate::revck::loop_condition(cond) else { continue };
+                let Some(&init) = cvals.get(&counter) else { continue };
+                let Ok((step, _)) = crate::revck::loop_counter_step(body, &counter) else { continue };
+                let Ok((trips, final_v)) = crate::revck::loop_trips(cmp, init, bound, step) else { continue };
+                plans.insert(i, WP {
+                    counter: counter.clone(),
+                    init,
+                    step,
+                    trips,
+                    body: body[..body.len().saturating_sub(1)].to_vec(),
+                });
+                cvals.insert(counter, final_v);
+            }
+            _ => {}
+        }
+    }
+    for i in (0..stmts.len()).rev() {
+        let s = &stmts[i];
+        match &s.v {
+            Stmt::Let { mutable: true, .. } => {}
+            Stmt::While { .. } => {
+                if let Some(p) = plans.get(&i) {
+                    for k in (0..p.trips).rev() {
+                        let val = p.init + (k as i64) * p.step;
+                        let sub: Vec<Sp<Stmt>> = p.body.iter().map(|x| subst_stmt(x, &p.counter, val)).collect();
+                        inv_hblock(&sub, out);
+                    }
+                }
+            }
+            _ => {
+                let mut cs = s.clone();
+                for (n, v) in &pre[i] {
+                    if *n != "__never" {
+                        cs = subst_stmt(&cs, n, *v);
+                    }
+                }
+                inv_hstmt(&cs, out);
+            }
+        }
+    }
+}
+
+/// Invert a tensor `rev fn` body: assignments/swaps, dual `fi`, constant
+/// `for`, bounded counter `while`, and context-dispatched `match`.
+fn inv_tensor_body(stmts: &[Sp<Stmt>], out: &mut Vec<Sp<Stmt>>) {
+    struct WP { counter: String, init: i64, step: i64, trips: usize, body: Vec<Sp<Stmt>> }
+    let mut cvals: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut pre: Vec<std::collections::HashMap<String, i64>> = Vec::new();
+    let mut plans: std::collections::HashMap<usize, WP> = std::collections::HashMap::new();
+    for (i, s) in stmts.iter().enumerate() {
+        pre.push(cvals.clone());
+        match &s.v {
+            Stmt::Let { name, mutable: true, expr, .. } => {
+                if let Some(v) = crate::revck::const_int(expr) { cvals.insert(name.v.clone(), v); }
+            }
+            Stmt::While { cond, body } => {
+                let Some((counter, cmp, bound)) = crate::revck::loop_condition(cond) else { continue };
+                let Some(&init) = cvals.get(&counter) else { continue };
+                let Ok((step, _)) = crate::revck::loop_counter_step(body, &counter) else { continue };
+                let Ok((trips, final_v)) = crate::revck::loop_trips(cmp, init, bound, step) else { continue };
+                plans.insert(i, WP { counter: counter.clone(), init, step, trips, body: body[..body.len().saturating_sub(1)].to_vec() });
+                cvals.insert(counter, final_v);
+            }
+            _ => {}
+        }
+    }
+    for i in (0..stmts.len()).rev() {
+        let s = &stmts[i];
+        match &s.v {
+            Stmt::Assign { name, op, expr } => {
+                out.push(sp(Stmt::Assign { name: name.clone(), op: inv_op(*op), expr: expr.clone() }, s.line, s.col));
+            }
+            Stmt::Swap { .. } => out.push(s.clone()),
+            Stmt::RevIf { test, assertion, then, els } => {
+                let mut it = Vec::new(); inv_tensor_body(then, &mut it);
+                let mut ie = Vec::new(); inv_tensor_body(els, &mut ie);
+                let not_a = sp(Expr::Unary(UnOp::Not, Box::new(assertion.clone())), s.line, s.col);
+                let not_t = sp(Expr::Unary(UnOp::Not, Box::new(test.clone())), s.line, s.col);
+                out.push(sp(Stmt::RevIf { test: not_a, assertion: not_t, then: ie, els: it }, s.line, s.col));
+            }
+            Stmt::Match { expr, arms } => {
+                let mut iarms = Vec::new();
+                for (p, b) in arms {
+                    let mut ib = Vec::new(); inv_tensor_body(b, &mut ib);
+                    iarms.push((p.clone(), ib));
+                }
+                out.push(sp(Stmt::Match { expr: expr.clone(), arms: iarms }, s.line, s.col));
+            }
+            Stmt::For { var, lo, hi, body } => {
+                let (Expr::Int(a), Expr::Int(b)) = (&lo.v, &hi.v) else { continue };
+                for k in (*a..*b).rev() {
+                    let sub: Vec<Sp<Stmt>> = body.iter().map(|x| subst_stmt(x, &var.v, k)).collect();
+                    inv_tensor_body(&sub, out);
+                }
+            }
+            Stmt::While { .. } => {
+                if let Some(p) = plans.get(&i) {
+                    for k in (0..p.trips).rev() {
+                        let val = p.init + (k as i64) * p.step;
+                        let sub: Vec<Sp<Stmt>> = p.body.iter().map(|x| subst_stmt(x, &p.counter, val)).collect();
+                        inv_tensor_body(&sub, out);
+                    }
+                }
+            }
+            Stmt::Let { .. } | Stmt::Expr(_) | Stmt::Return(_) | Stmt::Break | Stmt::Continue => {}
+            _ => {
+                let mut cs = s.clone();
+                for (n, v) in &pre[i] { cs = subst_stmt(&cs, n, *v); }
+                if let Stmt::Assign { name, op, expr } = &cs.v {
+                    out.push(sp(Stmt::Assign { name: name.clone(), op: inv_op(*op), expr: expr.clone() }, cs.line, cs.col));
+                }
+            }
+        }
     }
 }

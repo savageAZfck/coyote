@@ -197,12 +197,14 @@ decl       += 'import' stringlit ';'?
             | 'table' ident ':' type ('@' stringlit)?
             | 'struct' ident '{' (ident ':' hty)* '}'
             | 'enum' ident '{' (ident ('(' hty* ')')?)* '}'
-            | ('det'|'stoch')? 'host' ('det'|'stoch')? 'fn' ident
+            | ('det'|'stoch')? 'host' ('det'|'stoch')? 'fn' ident ('<' ident (',' ident)* '>')?
               '(' (ident ':' hty)* ')' ('->' hty)? ('cap' ident (',' ident)*)? block
+            | 'impl' ident ('for' ident)? '{' (hostfn | fn)* '}'
             | 'reflex' ident '(' (ident ':' hty)* ')' ('->' hty)? block
 hty        := 'i64' | 'f64' | 'bool' | 'str' | 'token' | 'dfa' | 'unit'
             | dtype '[' int (',' int)* ']'          # literal dims only
             | '[' hty ']' | '{' hty ':' hty '}'     # vec and map
+            | 'fn' '(' (hty (',' hty)*)? ')' '->' hty   # host function / closure value
             | ident                                 # struct or enum name
             | 'ane' '(' (hty)* ')' '->' hty         # program value type
 hstmt      := 'let'|'var' ident (':' hty)? '=' expr ';'

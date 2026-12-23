@@ -160,6 +160,296 @@ enum Gen {
 
 type Dims = HashMap<String, Gen>;
 
+const MAX_TENSOR_LOOP_TRIPS: i64 = 65_536;
+
+fn is_cmp(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+    )
+}
+
+/// Compile-time numeric evaluation that also follows constant `let` bindings.
+/// Used for `let n = 4; for i in 0..n { ... }` unrolling.
+fn const_num_let(
+    e: &Sp<Expr>,
+    dims: &Dims,
+    letmap: &HashMap<String, Sp<Expr>>,
+) -> CResult<f64> {
+    const_num_let_depth(e, dims, letmap, 0)
+}
+
+fn const_num_let_depth(
+    e: &Sp<Expr>,
+    dims: &Dims,
+    letmap: &HashMap<String, Sp<Expr>>,
+    depth: usize,
+) -> CResult<f64> {
+    if depth > 32 {
+        return diag("constant `let` chain too deep", e.line, e.col);
+    }
+    match &e.v {
+        Expr::Lit(f) => Ok(*f),
+        Expr::Int(n) => Ok(*n as f64),
+        Expr::Ident(s) => match dims.get(s) {
+            Some(Gen::Dim(v)) => Ok(*v as f64),
+            _ => match letmap.get(s) {
+                Some(d) => const_num_let_depth(d, dims, letmap, depth + 1),
+                None => diag(format!("`{s}` is not a compile-time constant"), e.line, e.col),
+            },
+        },
+        Expr::Unary(UnOp::Neg, a) => Ok(-const_num_let_depth(a, dims, letmap, depth + 1)?),
+        Expr::Unary(UnOp::Not, _) => diag("`!` is not a numeric expression", e.line, e.col),
+        Expr::Bin(op, a, b) => {
+            let x = const_num_let_depth(a, dims, letmap, depth + 1)?;
+            let y = const_num_let_depth(b, dims, letmap, depth + 1)?;
+            match op {
+                BinOp::Add => Ok(x + y),
+                BinOp::Sub => Ok(x - y),
+                BinOp::Mul => Ok(x * y),
+                BinOp::Div if y != 0.0 => Ok(x / y),
+                BinOp::Div => diag("constant division by zero", e.line, e.col),
+                BinOp::Mod if y != 0.0 => Ok(x % y),
+                BinOp::Mod => diag("constant modulo by zero", e.line, e.col),
+                _ => diag("not a constant numeric expression", e.line, e.col),
+            }
+        }
+        _ => diag(
+            "not a compile-time constant expression",
+            e.line,
+            e.col,
+        ),
+    }
+}
+
+/// Compile-time numeric evaluation for tensor control flow: literals,
+/// generic dims, unary minus, and integer/float arithmetic. Anything
+/// that depends on runtime data fails closed.
+fn const_num(e: &Sp<Expr>, dims: &Dims) -> CResult<f64> {
+    match &e.v {
+        Expr::Lit(f) => Ok(*f),
+        Expr::Int(n) => Ok(*n as f64),
+        Expr::Ident(s) => match dims.get(s) {
+            Some(Gen::Dim(v)) => Ok(*v as f64),
+            _ => diag(
+                format!("`{s}` is not a compile-time constant"),
+                e.line,
+                e.col,
+            ),
+        },
+        Expr::Unary(UnOp::Neg, a) => Ok(-const_num(a, dims)?),
+        Expr::Unary(UnOp::Not, _) => diag("`!` is not a numeric expression", e.line, e.col),
+        Expr::Bin(op, a, b) => {
+            let x = const_num(a, dims)?;
+            let y = const_num(b, dims)?;
+            match op {
+                BinOp::Add => Ok(x + y),
+                BinOp::Sub => Ok(x - y),
+                BinOp::Mul => Ok(x * y),
+                BinOp::Div => {
+                    if y == 0.0 {
+                        diag("constant division by zero", e.line, e.col)
+                    } else {
+                        Ok(x / y)
+                    }
+                }
+                BinOp::Mod => {
+                    if y == 0.0 {
+                        diag("constant modulo by zero", e.line, e.col)
+                    } else {
+                        Ok(x % y)
+                    }
+                }
+                _ => diag(
+                    "expected a compile-time numeric expression",
+                    e.line,
+                    e.col,
+                ),
+            }
+        }
+        _ => diag(
+            "expected a compile-time constant expression",
+            e.line,
+            e.col,
+        ),
+    }
+}
+
+/// Compile-time boolean evaluation for `if`/`fi` conditions.
+fn const_bool(e: &Sp<Expr>, dims: &Dims) -> CResult<bool> {
+    match &e.v {
+        Expr::Bool(b) => Ok(*b),
+        Expr::Unary(UnOp::Not, a) => Ok(!const_bool(a, dims)?),
+        Expr::Bin(BinOp::And, a, b) => Ok(const_bool(a, dims)? && const_bool(b, dims)?),
+        Expr::Bin(BinOp::Or, a, b) => Ok(const_bool(a, dims)? || const_bool(b, dims)?),
+        Expr::Bin(op, a, b) if is_cmp(*op) => {
+            let x = const_num(a, dims)?;
+            let y = const_num(b, dims)?;
+            Ok(match op {
+                BinOp::Eq => x == y,
+                BinOp::Ne => x != y,
+                BinOp::Lt => x < y,
+                BinOp::Gt => x > y,
+                BinOp::Le => x <= y,
+                BinOp::Ge => x >= y,
+                _ => unreachable!(),
+            })
+        }
+        _ => match const_num(e, dims) {
+            Ok(n) => Ok(n != 0.0),
+            Err(_) => diag(
+                "condition must be a compile-time constant for this tensor `if`/`fi` folding path; runtime tensor conditions use the select path",
+                e.line,
+                e.col,
+            ),
+        },
+    }
+}
+
+/// Substitute a loop variable in an expression (used for constant-bound
+/// tensor `for` unrolling).
+fn subst_expr(e: &Sp<Expr>, var: &str, repl: &Sp<Expr>) -> Sp<Expr> {
+    let v = match &e.v {
+        Expr::Ident(s) if s == var => repl.v.clone(),
+        Expr::VecLit(xs) => Expr::VecLit(xs.iter().map(|x| subst_expr(x, var, repl)).collect()),
+        Expr::MapLit(xs) => Expr::MapLit(
+            xs.iter()
+                .map(|(k, v)| (subst_expr(k, var, repl), subst_expr(v, var, repl)))
+                .collect(),
+        ),
+        Expr::StructLit(name, fs) => Expr::StructLit(
+            name.clone(),
+            fs.iter()
+                .map(|(n, x)| (n.clone(), subst_expr(x, var, repl)))
+                .collect(),
+        ),
+        Expr::Unary(op, a) => Expr::Unary(*op, Box::new(subst_expr(a, var, repl))),
+        Expr::Bin(op, a, b) => Expr::Bin(
+            *op,
+            Box::new(subst_expr(a, var, repl)),
+            Box::new(subst_expr(b, var, repl)),
+        ),
+        Expr::Transpose(a) => Expr::Transpose(Box::new(subst_expr(a, var, repl))),
+        Expr::Call(n, pos, named) => Expr::Call(
+            n.clone(),
+            pos.iter().map(|a| subst_expr(a, var, repl)).collect(),
+            named
+                .iter()
+                .map(|(k, a)| (k.clone(), subst_expr(a, var, repl)))
+                .collect(),
+        ),
+        Expr::Uncall(n, pos) => {
+            Expr::Uncall(n.clone(), pos.iter().map(|a| subst_expr(a, var, repl)).collect())
+        }
+        Expr::Index(base, idxs) => Expr::Index(
+            Box::new(subst_expr(base, var, repl)),
+            idxs.iter()
+                .map(|ix| {
+                    let iv = match &ix.v {
+                        Index::Expr(x) => Index::Expr(subst_expr(x, var, repl)),
+                        Index::Range(lo, hi) => Index::Range(
+                            lo.as_ref().map(|x| Box::new(subst_expr(x, var, repl))),
+                            hi.as_ref().map(|x| Box::new(subst_expr(x, var, repl))),
+                        ),
+                    };
+                    sp(iv, ix.line, ix.col)
+                })
+                .collect(),
+        ),
+        Expr::Field(base, f) => {
+            Expr::Field(Box::new(subst_expr(base, var, repl)), f.clone())
+        }
+        Expr::Try(a) => Expr::Try(Box::new(subst_expr(a, var, repl))),
+        other => other.clone(),
+    };
+    sp(v, e.line, e.col)
+}
+
+fn subst_stmt(s: &Sp<Stmt>, var: &str, repl: &Sp<Expr>) -> Sp<Stmt> {
+    let v = match &s.v {
+        Stmt::Let { name, hty, ty, mutable, expr } => Stmt::Let {
+            name: name.clone(),
+            hty: hty.clone(),
+            ty: ty.clone(),
+            mutable: *mutable,
+            expr: subst_expr(expr, var, repl),
+        },
+        Stmt::Assign { name, op, expr } => Stmt::Assign {
+            name: name.clone(),
+            op: *op,
+            expr: subst_expr(expr, var, repl),
+        },
+        Stmt::Store { target, op, expr } => Stmt::Store {
+            target: subst_expr(target, var, repl),
+            op: *op,
+            expr: subst_expr(expr, var, repl),
+        },
+        Stmt::If { cond, then, els } => Stmt::If {
+            cond: subst_expr(cond, var, repl),
+            then: then.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+            els: els.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+        },
+        Stmt::RevIf { test, assertion, then, els } => Stmt::RevIf {
+            test: subst_expr(test, var, repl),
+            assertion: subst_expr(assertion, var, repl),
+            then: then.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+            els: els.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+        },
+        Stmt::Swap { left, right } => Stmt::Swap {
+            left: subst_expr(left, var, repl),
+            right: subst_expr(right, var, repl),
+        },
+        Stmt::Uncall { name, args } => Stmt::Uncall {
+            name: name.clone(),
+            args: args.iter().map(|x| subst_expr(x, var, repl)).collect(),
+        },
+        Stmt::Match { expr, arms } => Stmt::Match {
+            expr: subst_expr(expr, var, repl),
+            arms: arms
+                .iter()
+                .map(|(p, body)| {
+                    let nb = if let Pat::Variant { binds, .. } = p {
+                        if binds.iter().any(|b| b.v == var) {
+                            body.clone()
+                        } else {
+                            body.iter().map(|x| subst_stmt(x, var, repl)).collect()
+                        }
+                    } else {
+                        body.iter().map(|x| subst_stmt(x, var, repl)).collect()
+                    };
+                    (p.clone(), nb)
+                })
+                .collect(),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: subst_expr(cond, var, repl),
+            body: body.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+        },
+        Stmt::For { var: fv, lo, hi, body } => {
+            if fv.v == var {
+                Stmt::For {
+                    var: fv.clone(),
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    body: body.clone(),
+                }
+            } else {
+                Stmt::For {
+                    var: fv.clone(),
+                    lo: subst_expr(lo, var, repl),
+                    hi: subst_expr(hi, var, repl),
+                    body: body.iter().map(|x| subst_stmt(x, var, repl)).collect(),
+                }
+            }
+        }
+        Stmt::Return(e) => Stmt::Return(e.as_ref().map(|x| subst_expr(x, var, repl))),
+        Stmt::Expr(e) => Stmt::Expr(subst_expr(e, var, repl)),
+        Stmt::Break => Stmt::Break,
+        Stmt::Continue => Stmt::Continue,
+    };
+    sp(v, s.line, s.col)
+}
+
 pub(crate) struct Ck {
     pub(crate) fns: HashMap<String, Sp<Fn>>,
     pub(crate) params: HashMap<String, (Qual, Ty, Option<String>)>,
@@ -286,11 +576,10 @@ impl Ck {
         let (l, c) = (e.line, e.col);
         match &e.v {
             Expr::Try(_) => diag("`?` is host-stratum only — not a tensor op", l, c),
-            Expr::Uncall(..) => diag(
-                "`uncall` is host-stratum — tensor `rev fn`s are self-contained",
-                l,
-                c,
-            ),
+            Expr::Uncall(name, pos) => {
+                let inv = self.resolve_inverse_name(name, l, c)?;
+                self.call(&inv, pos, &[], env, dims, depth, l, c)
+            }
             Expr::Lit(f) => Ok(Typed {
                 e: TExpr::Lit(*f),
                 ty: CTy::scalar(DType::F32),
@@ -299,8 +588,11 @@ impl Ck {
                 e: TExpr::Int(*n),
                 ty: CTy::scalar(DType::I32),
             }),
-            Expr::Bool(_)
-            | Expr::Str(_)
+            Expr::Bool(b) => Ok(Typed {
+                e: TExpr::Int(i64::from(*b)),
+                ty: CTy::scalar(DType::I32),
+            }),
+            Expr::Str(_)
             | Expr::VecLit(_)
             | Expr::MapLit(_)
             | Expr::StructLit(..) => diag("host-stratum value — belongs inside `host fn`", l, c),
@@ -320,33 +612,64 @@ impl Ck {
                 }
             }
             Expr::Unary(op, a) => {
-                if *op == UnOp::Not {
-                    return diag("`!` is host-stratum — belongs inside `host fn`", l, c);
-                }
                 let a = self.expr(a, env, dims, depth)?;
                 if !is_numeric(a.ty.dt) {
                     return diag("unary op on non-numeric", l, c);
                 }
-                let ty = a.ty.clone();
+                // Boolean `!` is a real tensor/scalar op: it produces 0/1
+                // with the operand's shape. The host stratum has its own
+                // implementation; this keeps tensor control flow runtime.
+                let ty = if *op == UnOp::Not {
+                    CTy {
+                        dt: DType::I32,
+                        dims: a.ty.dims.clone(),
+                    }
+                } else {
+                    a.ty.clone()
+                };
                 Ok(Typed {
                     e: TExpr::Unary(*op, Box::new(a)),
                     ty,
                 })
             }
-            Expr::Bin(op, a, b) => {
-                let a = self.expr(a, env, dims, depth)?;
-                let b = self.expr(b, env, dims, depth)?;
+            Expr::Bin(op, a_ast, b_ast) => {
+                if is_cmp(*op) {
+                    // Compile-time comparisons fold to an integer constant.
+                    if let Ok(b) = const_bool(e, dims) {
+                        return Ok(Typed {
+                            e: TExpr::Int(i64::from(b)),
+                            ty: CTy::scalar(DType::I32),
+                        });
+                    }
+                    let a = self.expr(a_ast, env, dims, depth)?;
+                    let b = self.expr(b_ast, env, dims, depth)?;
+                    let shape = self.elementwise_ty(&a.ty, &b.ty, l, c)?;
+                    return Ok(Typed {
+                        e: TExpr::Bin(*op, Box::new(a), Box::new(b)),
+                        ty: CTy {
+                            dt: DType::I32,
+                            dims: shape.dims,
+                        },
+                    });
+                }
+                let a = self.expr(a_ast, env, dims, depth)?;
+                let b = self.expr(b_ast, env, dims, depth)?;
                 let ty = match op {
                     BinOp::MatMul => self.matmul_ty(&a.ty, &b.ty, l, c)?,
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                         self.elementwise_ty(&a.ty, &b.ty, l, c)?
                     }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                        CTy::scalar(DType::I32)
+                    BinOp::And | BinOp::Or => {
+                        let shape = self.elementwise_ty(&a.ty, &b.ty, l, c)?;
+                        CTy {
+                            dt: DType::I32,
+                            dims: shape.dims,
+                        }
                     }
-                    BinOp::Mod | BinOp::And | BinOp::Or => {
+                    BinOp::Mod => {
                         return diag("host-stratum operator — belongs inside `host fn`", l, c)
                     }
+                    _ => unreachable!(),
                 };
                 Ok(Typed {
                     e: TExpr::Bin(*op, Box::new(a), Box::new(b)),
@@ -403,15 +726,48 @@ impl Ck {
                     let dim = base.ty.dims[i];
                     match &ix.v {
                         Index::Expr(ie) => {
-                            let v = self.const_int(ie, dims)?;
-                            if v < 0 || v >= dim {
-                                return diag(
-                                    format!("index {v} out of bounds for dim {dim}"),
-                                    ix.line,
-                                    ix.col,
-                                );
+                            match self.const_int(ie, dims) {
+                                Ok(v) => {
+                                    if v < 0 || v >= dim {
+                                        return diag(
+                                            format!("index {v} out of bounds for dim {dim}"),
+                                            ix.line,
+                                            ix.col,
+                                        );
+                                    }
+                                    tidx.push(TIndex::Lit(v));
+                                }
+                                Err(_) if idxs.len() == 1 && base.ty.dims.len() == 1 => {
+                                    // Runtime scalar index into a 1-D tensor.
+                                    // Lowered as a gather/read operation in eval
+                                    // and rejected only where a static graph
+                                    // cannot represent it.
+                                    let iv = self.expr(ie, env, dims, depth)?;
+                                    if !iv.ty.is_scalar() {
+                                        return diag(
+                                            "runtime tensor index must be a scalar",
+                                            ix.line,
+                                            ix.col,
+                                        );
+                                    }
+                                    let out_ty = CTy::scalar(base.ty.dt);
+                                    return Ok(Typed {
+                                        e: TExpr::Call(
+                                            "__index".into(),
+                                            vec![base.clone(), iv],
+                                            Vec::new(),
+                                        ),
+                                        ty: out_ty,
+                                    });
+                                }
+                                Err(_) => {
+                                    return diag(
+                                        "runtime tensor indexing currently requires a 1-D base and one scalar index",
+                                        ix.line,
+                                        ix.col,
+                                    )
+                                }
                             }
-                            tidx.push(TIndex::Lit(v));
                         }
                         Index::Range(lo, hi) => {
                             let lv = match lo {
@@ -486,6 +842,24 @@ impl Ck {
                 ),
             },
             Expr::Unary(UnOp::Neg, a) => Ok(-self.const_int(a, dims)?),
+            Expr::Bin(op, a, b)
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                ) =>
+            {
+                let x = self.const_int(a, dims)? as f64;
+                let y = self.const_int(b, dims)? as f64;
+                let v = match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div if y != 0.0 => (x / y).floor(),
+                    BinOp::Mod if y != 0.0 => x % y,
+                    _ => return diag("invalid constant division", e.line, e.col),
+                };
+                Ok(v as i64)
+            }
             _ => diag("index must be a constant or generic dim", e.line, e.col),
         }
     }
@@ -926,6 +1300,37 @@ impl Ck {
         })
     }
 
+    /// resolve `uncall f(...)` to the compiler-derived or hand-written
+    /// inverse declaration of a tensor `rev fn`.
+    fn resolve_inverse_name(&self, name: &str, l: usize, c: usize) -> CResult<String> {
+        let f = self.fns.get(name).ok_or(()).map_err(|_| Diag {
+            msg: format!("`uncall {name}` — unknown function"),
+            line: l,
+            col: c,
+        })?;
+        if f.v.target != Target::Rev {
+            return diag(
+                format!("`uncall {name}` requires a `rev fn` — only reversible functions have inverses"),
+                l,
+                c,
+            );
+        }
+        let inv = f
+            .v
+            .inv
+            .as_ref()
+            .map(|i| i.v.clone())
+            .unwrap_or_else(|| format!("{name}_inv"));
+        if !self.fns.contains_key(&inv) {
+            return diag(
+                format!("`uncall {name}` — inverse `{inv}` was not derived (unsupported rev signature)"),
+                l,
+                c,
+            );
+        }
+        Ok(inv)
+    }
+
     /// typecheck a statement list; returns (stmts, trailing-expr).
     /// `letmap` records let-bound source exprs so param updates like
     /// `w -= lr * dw` can fold through the binding to a grad call.
@@ -1055,14 +1460,267 @@ impl Ck {
                         out.push(TStmt::Expr(te));
                     }
                 }
-                Stmt::If { .. }
-                | Stmt::Match { .. }
-                | Stmt::While { .. }
-                | Stmt::For { .. }
-                | Stmt::Break
-                | Stmt::Continue => {
+                Stmt::If { cond, then, els } => {
+                    if let Ok(take_then) = const_bool(cond, dims) {
+                        let branch = if take_then { then } else { els };
+                        let saved_env = env.clone();
+                        let saved_lm = letmap.clone();
+                        let (stmts, branch_last) =
+                            self.body(branch, env, dims, depth, letmap)?;
+                        if let Some(t) = branch_last {
+                            if terminal {
+                                last = Some(t);
+                            } else {
+                                out.push(TStmt::Expr(t));
+                            }
+                        }
+                        out.extend(stmts);
+                        *env = saved_env;
+                        *letmap = saved_lm;
+                    } else {
+                        // Runtime condition: type both branches and emit a
+                        // real select node. Scalar conditions choose one
+                        // branch; tensor conditions select lane-wise.
+                        let cond_t = self.expr(cond, env, dims, depth)?;
+                        let mut then_env = env.clone();
+                        let mut then_lm = letmap.clone();
+                        let (then_stmts, then_last) = self.body(
+                            then,
+                            &mut then_env,
+                            dims,
+                            depth,
+                            &mut then_lm,
+                        )?;
+                        let mut else_env = env.clone();
+                        let mut else_lm = letmap.clone();
+                        let (else_stmts, else_last) = self.body(
+                            els,
+                            &mut else_env,
+                            dims,
+                            depth,
+                            &mut else_lm,
+                        )?;
+                        if then_last.is_some() != else_last.is_some() {
+                            return diag(
+                                "runtime `if`: both branches must produce a value or neither may",
+                                s.line,
+                                s.col,
+                            );
+                        }
+                        let wrap = |stmts: Vec<TStmt>, v: Typed| -> Typed {
+                            if stmts.is_empty() {
+                                v
+                            } else {
+                                let ty = v.ty.clone();
+                                Typed {
+                                    e: TExpr::Block(stmts, Box::new(v)),
+                                    ty,
+                                }
+                            }
+                        };
+                        let (mut tv, mut ev) = match (then_last, else_last) {
+                            (Some(a), Some(b)) => (wrap(then_stmts, a), wrap(else_stmts, b)),
+                            (None, None) => {
+                                let unit = CTy::scalar(DType::I32);
+                                let z = Typed {
+                                    e: TExpr::Int(0),
+                                    ty: unit,
+                                };
+                                (wrap(then_stmts, z.clone()), wrap(else_stmts, z))
+                            }
+                            _ => unreachable!(),
+                        };
+                        let res_ty = self.elementwise_ty(&tv.ty, &ev.ty, s.line, s.col)?;
+                        if !cond_t.ty.is_scalar() && cond_t.ty.dims != res_ty.dims {
+                            return diag(
+                                format!(
+                                    "runtime `if` condition shape {} does not match branch shape {}",
+                                    cond_t.ty.show(),
+                                    res_ty.show()
+                                ),
+                                s.line,
+                                s.col,
+                            );
+                        }
+                        // Normalize scalar/tensor branch shapes so the select
+                        // node always sees matching result types.
+                        if tv.ty != res_ty {
+                            tv = Typed {
+                                e: TExpr::Call(
+                                    "__broadcast".into(),
+                                    vec![tv],
+                                    Vec::new(),
+                                ),
+                                ty: res_ty.clone(),
+                            };
+                        }
+                        if ev.ty != res_ty {
+                            ev = Typed {
+                                e: TExpr::Call(
+                                    "__broadcast".into(),
+                                    vec![ev],
+                                    Vec::new(),
+                                ),
+                                ty: res_ty.clone(),
+                            };
+                        }
+                        let sel = Typed {
+                            e: TExpr::Call(
+                                "__select".into(),
+                                vec![cond_t, tv, ev],
+                                Vec::new(),
+                            ),
+                            ty: res_ty,
+                        };
+                        if terminal {
+                            last = Some(sel);
+                        } else {
+                            out.push(TStmt::Expr(sel));
+                        }
+                    }
+                }
+                Stmt::RevIf {
+                    test,
+                    assertion,
+                    then,
+                    els,
+                } => {
+                    let test_v = const_bool(test, dims)?;
+                    let assert_v = const_bool(assertion, dims)?;
+                    if test_v != assert_v {
+                        return diag(
+                            "tensor `fi` assertion does not match the taken branch at compile time",
+                            s.line,
+                            s.col,
+                        );
+                    }
+                    let branch = if test_v { then } else { els };
+                    let saved_env = env.clone();
+                    let saved_lm = letmap.clone();
+                    let (stmts, branch_last) =
+                        self.body(branch, env, dims, depth, letmap)?;
+                    if let Some(t) = branch_last {
+                        if terminal {
+                            last = Some(t);
+                        } else {
+                            out.push(TStmt::Expr(t));
+                        }
+                    }
+                    out.extend(stmts);
+                    *env = saved_env;
+                    *letmap = saved_lm;
+                }
+                Stmt::For {
+                    var,
+                    lo,
+                    hi,
+                    body,
+                } => {
+                    let const_bounds = (
+                        const_num_let(lo, dims, letmap),
+                        const_num_let(hi, dims, letmap),
+                    );
+                    match const_bounds {
+                        (Ok(lo_v), Ok(hi_v)) => {
+                            if lo_v.fract() != 0.0 || hi_v.fract() != 0.0 {
+                                return diag(
+                                    "tensor `for` bounds must be integers",
+                                    lo.line,
+                                    lo.col,
+                                );
+                            }
+                            let lo_i = lo_v as i64;
+                            let hi_i = hi_v as i64;
+                            if hi_i < lo_i {
+                                return diag("tensor `for` range is empty/inverted", s.line, s.col);
+                            }
+                            let trips = hi_i - lo_i;
+                            if trips > MAX_TENSOR_LOOP_TRIPS {
+                                return diag(
+                                    format!(
+                                        "tensor `for` trip count {trips} exceeds unroll cap {MAX_TENSOR_LOOP_TRIPS}"
+                                    ),
+                                    s.line,
+                                    s.col,
+                                );
+                            }
+                            let saved_env = env.clone();
+                            let saved_lm = letmap.clone();
+                            for i in lo_i..hi_i {
+                                let repl = sp(Expr::Int(i), var.line, var.col);
+                                let iter_body: Vec<Sp<Stmt>> = body
+                                    .iter()
+                                    .map(|st| subst_stmt(st, &var.v, &repl))
+                                    .collect();
+                                let (stmts, iter_last) =
+                                    self.body(&iter_body, env, dims, depth, letmap)?;
+                                if let Some(t) = iter_last {
+                                    if i + 1 == hi_i && terminal {
+                                        last = Some(t);
+                                    } else {
+                                        out.push(TStmt::Expr(t));
+                                    }
+                                }
+                                out.extend(stmts);
+                            }
+                            *env = saved_env;
+                            *letmap = saved_lm;
+                        }
+                        _ => {
+                            // Runtime loop: bounds are scalar values computed
+                            // at execution time. The body is typed once with
+                            // the loop variable bound as an integer scalar;
+                            // the evaluator runs it for each iteration.
+                            let lo_t = self.expr(lo, env, dims, depth)?;
+                            let hi_t = self.expr(hi, env, dims, depth)?;
+                            if !lo_t.ty.is_scalar() || !hi_t.ty.is_scalar() {
+                                return diag(
+                                    "runtime tensor `for` bounds must be scalar expressions",
+                                    s.line,
+                                    s.col,
+                                );
+                            }
+                            let mut benv = env.clone();
+                            benv.insert(var.v.clone(), CTy::scalar(DType::I32));
+                            let mut blm = letmap.clone();
+                            let (bstmts, blast) =
+                                self.body(body, &mut benv, dims, depth, &mut blm)?;
+                            let body_ty = blast
+                                .as_ref()
+                                .map(|t| t.ty.clone())
+                                .unwrap_or_else(|| CTy::scalar(DType::I32));
+                            let tail = blast.unwrap_or(Typed {
+                                e: TExpr::Int(0),
+                                ty: body_ty.clone(),
+                            });
+                            let body_expr = Typed {
+                                e: TExpr::Block(bstmts, Box::new(tail)),
+                                ty: body_ty.clone(),
+                            };
+                            let var_mark = Typed {
+                                e: TExpr::Ident(var.v.clone()),
+                                ty: CTy::scalar(DType::I32),
+                            };
+                            let call_ty = body_ty;
+                            let for_expr = Typed {
+                                e: TExpr::Call(
+                                    "__for".into(),
+                                    vec![lo_t, hi_t, body_expr, var_mark],
+                                    Vec::new(),
+                                ),
+                                ty: call_ty,
+                            };
+                            if terminal {
+                                last = Some(for_expr);
+                            } else {
+                                out.push(TStmt::Expr(for_expr));
+                            }
+                        }
+                    }
+                }
+                Stmt::Match { .. } | Stmt::While { .. } | Stmt::Break | Stmt::Continue => {
                     return diag(
-                        "control flow is host-stratum — wrap it in `host fn`",
+                        "only constant `for` and compile-time `if` are supported in a tensor fn; match/while/break/continue are host-stratum",
                         s.line,
                         s.col,
                     )
@@ -1173,14 +1831,19 @@ impl Ck {
                         right: rname,
                     });
                 }
-                // reversible control-flow forms — tensor stratum is
-                // straight-line; these land with host-stratum rev (P4+).
-                Stmt::RevIf { .. } | Stmt::Uncall { .. } => {
-                    return diag(
-                        "reversible control-flow forms (`fi`, `uncall`) are not yet supported on the tensor stratum",
+                Stmt::Uncall { name, args } => {
+                    let inv = self.resolve_inverse_name(&name.v, s.line, s.col)?;
+                    let call = sp(
+                        Expr::Call(inv, args.clone(), Vec::new()),
                         s.line,
                         s.col,
-                    )
+                    );
+                    let te = self.expr(&call, env, dims, depth)?;
+                    if terminal {
+                        last = Some(te);
+                    } else {
+                        out.push(TStmt::Expr(te));
+                    }
                 }
             }
         }
@@ -1562,6 +2225,7 @@ pub(crate) fn collect(
                     src.as_ref().map(|s| s.v.clone()),
                 ));
             }
+            _ => {}
         }
     }
     Ok((

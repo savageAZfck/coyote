@@ -439,6 +439,101 @@ impl Lo {
         }
     }
 
+    /// Coerce a value to the result shape used by elementwise selection.
+    fn coerce_shape(&mut self, v: V, src_ty: &CTy, out_ty: &CTy) -> CResult<(String, bool)> {
+        if src_ty.dims == out_ty.dims {
+            return self.named(v, src_ty);
+        }
+        let elems = out_ty.numel().max(1) as usize;
+        if let V::Scalar(x) = v {
+            return Ok((self.bcast(x, elems), false));
+        }
+        let (n, t) = self.named(v, src_ty)?;
+        if src_ty.is_scalar() {
+            // Broadcast a runtime scalar to the output tensor shape.
+            let zero = self.bcast(0.0, elems);
+            let b = self.emit_op(out_ty, format!("add(x = {n}, y = {zero})"), t);
+            return self.named(b, out_ty);
+        }
+        Ok((n, t))
+    }
+
+    /// Emit a comparison as a normalized fp16 0/1 tensor using standard MIL
+    /// comparison + select ops. This keeps later boolean arithmetic and
+    /// conditional selection inside the supported fp16 elementwise family.
+    fn emit_cmp_named(
+        &mut self,
+        op: BinOp,
+        an: &str,
+        bn: &str,
+        out_ty: &CTy,
+        taint: bool,
+    ) -> V {
+        let shape = if out_ty.is_scalar() {
+            "[1, 1, 1, 1]".to_string()
+        } else {
+            mil_shape(out_ty)
+        };
+        let opname = match op {
+            BinOp::Eq => "equal",
+            BinOp::Ne => "not_equal",
+            BinOp::Lt => "less",
+            BinOp::Gt => "greater",
+            BinOp::Le => "less_equal",
+            BinOp::Ge => "greater_equal",
+            _ => unreachable!(),
+        };
+        let bname = self.fresh();
+        let _ = writeln!(
+            self.ops,
+            "        tensor<bool, {shape}> {bname} = {opname}(x = {an}, y = {bn})[name = string(\"{bname}\")];",
+        );
+        let elems = out_ty.numel().max(1) as usize;
+        let one = self.bcast(1.0, elems);
+        let zero = self.bcast(0.0, elems);
+        let name = self.fresh();
+        let _ = writeln!(
+            self.ops,
+            "        tensor<fp16, {shape}> {name} = select(cond = {bname}, a = {one}, b = {zero})[name = string(\"{name}\")];",
+        );
+        V::Named {
+            name,
+            ty: out_ty.clone(),
+            taint,
+        }
+    }
+
+    fn emit_cmp(&mut self, op: BinOp, a: &Typed, b: &Typed, out_ty: &CTy) -> CResult<V> {
+        let av = self.expr(a)?;
+        let bv = self.expr(b)?;
+        if let (V::Scalar(x), V::Scalar(y)) = (&av, &bv) {
+            let truth = match op {
+                BinOp::Eq => x == y,
+                BinOp::Ne => x != y,
+                BinOp::Lt => x < y,
+                BinOp::Gt => x > y,
+                BinOp::Le => x <= y,
+                BinOp::Ge => x >= y,
+                _ => unreachable!(),
+            };
+            return Ok(V::Scalar(if truth { 1.0 } else { 0.0 }));
+        }
+        let (an, at) = self.coerce_shape(av, &a.ty, out_ty)?;
+        let (bn, bt) = self.coerce_shape(bv, &b.ty, out_ty)?;
+        Ok(self.emit_cmp_named(op, &an, &bn, out_ty, at || bt))
+    }
+
+    fn emit_truth(&mut self, e: &Typed, out_ty: &CTy) -> CResult<(String, bool)> {
+        let v = self.expr(e)?;
+        if let V::Scalar(x) = v {
+            return Ok((self.bcast(if x != 0.0 { 1.0 } else { 0.0 }, out_ty.numel().max(1) as usize), false));
+        }
+        let (n, t) = self.coerce_shape(v, &e.ty, out_ty)?;
+        let zero = self.bcast(0.0, out_ty.numel().max(1) as usize);
+        let v = self.emit_cmp_named(BinOp::Ne, &n, &zero, out_ty, t);
+        self.named(v, out_ty)
+    }
+
     /// σ(x) as a mil name. The apply-LUT kernel is only probed to
     /// n=1024 — larger widths decompose into a clamped odd polynomial
     /// (deg-13 minimax on [−6,6], max err 4e-4 — under fp16 noise) over
@@ -579,7 +674,15 @@ impl Lo {
                     }
                 }
             }
-            TExpr::Unary(UnOp::Not, _) => diag("`!` is host-stratum", 0, 0),
+            TExpr::Unary(UnOp::Not, a) => {
+                let av = self.expr(a)?;
+                if let V::Scalar(x) = av {
+                    return Ok(V::Scalar(if x == 0.0 { 1.0 } else { 0.0 }));
+                }
+                let (an, at) = self.coerce_shape(av, &a.ty, &e.ty)?;
+                let zero = self.bcast(0.0, e.ty.numel().max(1) as usize);
+                Ok(self.emit_cmp_named(BinOp::Eq, &an, &zero, &e.ty, at))
+            }
             TExpr::Bin(op, a, b) => self.binop(*op, a, b, &e.ty),
             TExpr::Transpose(a) => {
                 // Standalone `.T` on rank-2 `[R, C]` -> `[C, R]`: emit the
@@ -613,6 +716,16 @@ impl Lo {
                             proj[j * k + (lo + j)] = 1.0;
                         }
                         return Ok(self.proj_matmul(&bn, m, k, &proj, &e.ty, taint));
+                    }
+                    if let TIndex::Lit(row) = idxs[0] {
+                        let k = base.ty.dims[0] as usize;
+                        let row = row as usize;
+                        if row >= k {
+                            return diag("lower: index out of bounds", 0, 0);
+                        }
+                        let mut proj = vec![0.0f32; k];
+                        proj[row] = 1.0;
+                        return Ok(self.proj_matmul(&bn, 1, k, &proj, &e.ty, taint));
                     }
                 }
                 if base.ty.dims.len() == 2 && idxs.len() == 1 {
@@ -866,7 +979,20 @@ impl Lo {
                 };
                 Ok(self.emit_op(ty, format!("{opname}(x = {an}, y = {bn})"), at || bt))
             }
-            _ => diag("comparison ops land with control flow in M4", 0, 0),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                self.emit_cmp(op, a, b, ty)
+            }
+            BinOp::And | BinOp::Or => {
+                let (an, at) = self.emit_truth(a, ty)?;
+                let (bn, bt) = self.emit_truth(b, ty)?;
+                let opname = if matches!(op, BinOp::And) { "minimum" } else { "maximum" };
+                Ok(self.emit_op(ty, format!("{opname}(x = {an}, y = {bn})"), at || bt))
+            }
+            _ => diag(
+                "ANE lowering does not support this binary operator",
+                0,
+                0,
+            ),
         }
     }
 
@@ -879,6 +1005,60 @@ impl Lo {
     ) -> CResult<V> {
         if name == "__ret" {
             return self.expr(&args[0]);
+        }
+        if name == "__broadcast" {
+            let v = self.expr(&args[0])?;
+            let (n, t) = self.coerce_shape(v, &args[0].ty, ty)?;
+            return Ok(V::Named {
+                name: n,
+                ty: ty.clone(),
+                taint: t,
+            });
+        }
+        if name == "__index" {
+            return diag(
+                "ANE lowering cannot lower a runtime scalar index to one static MIL graph; use a constant index or the CPU evaluator",
+                0,
+                0,
+            );
+        }
+        if name == "__for" {
+            return diag(
+                "ANE lowering cannot lower a runtime-bound tensor loop to one static MIL graph; use constant bounds for ANE or the CPU evaluator",
+                0,
+                0,
+            );
+        }
+        if name == "__select" {
+            let cond = self.expr(&args[0])?;
+            let then_v = self.expr(&args[1])?;
+            let else_v = self.expr(&args[2])?;
+            let (cn, ct) = self.coerce_shape(cond, &args[0].ty, ty)?;
+            let (tn, tt) = self.coerce_shape(then_v, &args[1].ty, ty)?;
+            let (en, et) = self.coerce_shape(else_v, &args[2].ty, ty)?;
+            let taint = ct || tt || et;
+            let elems = ty.numel().max(1) as usize;
+            let zero = self.bcast(0.0, elems);
+            let shape = if ty.is_scalar() {
+                "[1, 1, 1, 1]".to_string()
+            } else {
+                mil_shape(ty)
+            };
+            let bname = self.fresh();
+            let _ = writeln!(
+                self.ops,
+                "        tensor<bool, {shape}> {bname} = not_equal(x = {cn}, y = {zero})[name = string(\"{bname}\")];",
+            );
+            let name_out = self.fresh();
+            let _ = writeln!(
+                self.ops,
+                "        tensor<fp16, {shape}> {name_out} = select(cond = {bname}, a = {tn}, b = {en})[name = string(\"{name_out}\")];",
+            );
+            return Ok(V::Named {
+                name: name_out,
+                ty: ty.clone(),
+                taint,
+            });
         }
         if name == "gather" || name == "embed" {
             // `gather(table[V, D], onehot_idx[V]) -> f16[D]` lowers to `idx @ table`.

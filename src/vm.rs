@@ -14,7 +14,7 @@ use crate::lower::{init_weight_dims, sha256_hex};
 use crate::typeck::{CTy, TProgram};
 use mil_infer::graph::GraphRuntime;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------- bytecode
@@ -164,6 +164,16 @@ impl DfaMachine {
 
 // ---------------------------------------------------------------- values
 
+/// Host-closure handles ride in `Val::Ane` with this bit set; the low
+/// bits index `Vm.closures`. Ordinary ANE program indices never reach it.
+const CLOSURE_TAG: u32 = 0x8000_0000;
+
+#[derive(Clone)]
+struct ClosureVal {
+    fi: u32,
+    captures: Vec<Val>,
+}
+
 #[derive(Clone)]
 pub enum Val {
     Unit,
@@ -254,6 +264,486 @@ struct Frame {
     f: u32,
     ip: usize,
     base: usize,
+}
+
+// ---------------------------------------------------------------- quantum
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Qc {
+    re: f64,
+    im: f64,
+}
+
+impl Qc {
+    fn zero() -> Self {
+        Self { re: 0.0, im: 0.0 }
+    }
+    fn one() -> Self {
+        Self { re: 1.0, im: 0.0 }
+    }
+    fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    fn add(self, o: Self) -> Self {
+        Self { re: self.re + o.re, im: self.im + o.im }
+    }
+    fn sub(self, o: Self) -> Self {
+        Self { re: self.re - o.re, im: self.im - o.im }
+    }
+    fn mul(self, o: Self) -> Self {
+        Self {
+            re: self.re * o.re - self.im * o.im,
+            im: self.re * o.im + self.im * o.re,
+        }
+    }
+    fn scale(self, s: f64) -> Self {
+        Self { re: self.re * s, im: self.im * s }
+    }
+    fn abs2(self) -> f64 {
+        self.re * self.re + self.im * self.im
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum QGate {
+    X,
+    H,
+    Z,
+    S,
+    Sdg,
+    T,
+    Tdg,
+}
+
+impl QGate {
+    fn inverse(self) -> Self {
+        match self {
+            QGate::S => QGate::Sdg,
+            QGate::Sdg => QGate::S,
+            QGate::T => QGate::Tdg,
+            QGate::Tdg => QGate::T,
+            other => other,
+        }
+    }
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "x" | "qreg_x" => QGate::X,
+            "h" | "qreg_h" => QGate::H,
+            "z" | "qreg_z" => QGate::Z,
+            "s" | "qreg_s" => QGate::S,
+            "sdg" | "qreg_sdg" => QGate::Sdg,
+            "t" | "qreg_t" => QGate::T,
+            "tdg" | "qreg_tdg" => QGate::Tdg,
+            _ => return None,
+        })
+    }
+}
+
+enum QHandle {
+    Qubit { q: usize, hist: Vec<QGate> },
+    Reg(Vec<usize>),
+}
+
+/// Physical statevector limit. Qubit slots are recycled once measured or
+/// uncomputed, so long circuits are limited by simultaneous live qubits,
+/// not by total allocations. 26 qubits is a 1 GiB complex statevector.
+const MAX_QUANTUM_QUBITS: usize = 26;
+
+struct QuantumSim {
+    n_qubits: usize,
+    state: Vec<Qc>,
+    handles: HashMap<u64, QHandle>,
+    consumed: HashSet<u64>,
+    /// Physical qubit indices no longer owned by a live handle. They stay
+    /// in the statevector for the current layout and are reset to |0> when
+    /// reused, so the statevector does not grow per allocation.
+    free_qubits: Vec<usize>,
+    next_handle: u64,
+}
+
+fn qrand(rng: &mut u64) -> f64 {
+    // SplitMix64: advance the state, then mix to a 53-bit uniform value.
+    // Measurement must consume this even for exact 50/50 superpositions.
+    *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+impl QuantumSim {
+    fn new() -> Self {
+        Self {
+            n_qubits: 0,
+            state: vec![Qc::one()],
+            handles: HashMap::new(),
+            consumed: HashSet::new(),
+            free_qubits: Vec::new(),
+            next_handle: 1,
+        }
+    }
+
+    /// True only while a linear handle still owns a quantum state. Consumed
+    /// handles and collapsed/measured qubits are not live, so a VM with no
+    /// outstanding qubit/register handles can be snapshotted.
+    fn is_live(&self) -> bool {
+        !self.handles.is_empty()
+    }
+
+    fn fresh_handle(&mut self) -> u64 {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.saturating_add(1);
+        h
+    }
+
+    /// Remove a physical qubit from its values and recycle the slot. The
+    /// qubit must be either collapsed by measurement or uncomputed back to
+    /// a product state; reset_physical handles the reset on reuse.
+    fn release_physical(&mut self, q: usize) {
+        if q < self.n_qubits && !self.free_qubits.contains(&q) {
+            self.free_qubits.push(q);
+        }
+    }
+
+    /// Reset a recycled physical qubit to |0>. A free qubit is normally a
+    /// product state |0> or |1>; the deterministic projection handles the
+    /// remaining collapsed branches without changing other live qubits.
+    fn reset_physical(&mut self, q: usize) -> Result<(), String> {
+        if q >= self.n_qubits {
+            return Err(format!("quantum: invalid qubit {q}"));
+        }
+        let mask = 1usize << q;
+        let len = self.state.len();
+        let mut p0 = 0.0;
+        for i in 0..len {
+            if i & mask == 0 {
+                p0 += self.state[i].abs2();
+            }
+        }
+        if p0 > 1e-15 {
+            let inv = 1.0 / p0.sqrt();
+            for i in 0..len {
+                if i & mask == 0 {
+                    self.state[i] = self.state[i].scale(inv);
+                } else {
+                    self.state[i] = Qc::zero();
+                }
+            }
+        } else {
+            // The branch is |1>; map it to |0> without touching other wires.
+            for i in 0..len {
+                if i & mask == 0 {
+                    let j = i | mask;
+                    self.state[i] = self.state[j];
+                    self.state[j] = Qc::zero();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn alloc_physical(&mut self) -> Result<usize, String> {
+        if let Some(q) = self.free_qubits.pop() {
+            self.reset_physical(q)?;
+            return Ok(q);
+        }
+        if self.n_qubits >= MAX_QUANTUM_QUBITS {
+            return Err(format!(
+                "quantum: statevector memory limit reached ({MAX_QUANTUM_QUBITS} simultaneous live qubits)"
+            ));
+        }
+        let old_len = self.state.len();
+        let new_len = old_len
+            .checked_mul(2)
+            .ok_or_else(|| "quantum: statevector size overflow".to_string())?;
+        if new_len.checked_mul(std::mem::size_of::<Qc>()).map_or(true, |b| b > 1usize << 30) {
+            return Err("quantum: statevector memory limit exceeded (1 GiB)".into());
+        }
+        let mut ns = vec![Qc::zero(); new_len];
+        ns[..old_len].copy_from_slice(&self.state);
+        self.state = ns;
+        let q = self.n_qubits;
+        self.n_qubits += 1;
+        Ok(q)
+    }
+
+    fn alloc(&mut self) -> Result<u64, String> {
+        let q = self.alloc_physical()?;
+        let h = self.fresh_handle();
+        self.handles.insert(
+            h,
+            QHandle::Qubit {
+                q,
+                hist: Vec::new(),
+            },
+        );
+        Ok(h)
+    }
+
+    fn ensure_qubit(&mut self, h: u64) -> Result<usize, String> {
+        match self.handles.get(&h) {
+            Some(QHandle::Qubit { q, .. }) => return Ok(*q),
+            Some(QHandle::Reg(_)) => {
+                return Err(format!("Qubit operation on register handle {h}"))
+            }
+            None => {}
+        }
+        if self.consumed.contains(&h) {
+            return Err(format!("qubit handle {h} was already consumed"));
+        }
+        let q = self.alloc_physical()?;
+        self.handles.insert(
+            h,
+            QHandle::Qubit {
+                q,
+                hist: Vec::new(),
+            },
+        );
+        if h >= self.next_handle {
+            self.next_handle = h.saturating_add(1);
+        }
+        Ok(q)
+    }
+
+    fn ensure_reg(&mut self, h: u64, n: usize) -> Result<Vec<usize>, String> {
+        match self.handles.get(&h) {
+            Some(QHandle::Reg(qs)) => {
+                if qs.len() != n {
+                    return Err(format!(
+                        "register handle {h} has width {}, expected {n}",
+                        qs.len()
+                    ));
+                }
+                return Ok(qs.clone());
+            }
+            Some(QHandle::Qubit { .. }) => {
+                return Err(format!("QReg operation on qubit handle {h}"))
+            }
+            None => {}
+        }
+        if self.consumed.contains(&h) {
+            return Err(format!("register handle {h} was already consumed"));
+        }
+        let mut qs = Vec::with_capacity(n);
+        for _ in 0..n {
+            qs.push(self.alloc_physical()?);
+        }
+        self.handles.insert(h, QHandle::Reg(qs.clone()));
+        if h >= self.next_handle {
+            self.next_handle = h.saturating_add(1);
+        }
+        Ok(qs)
+    }
+
+    fn apply_gate(&mut self, q: usize, g: QGate) -> Result<(), String> {
+        if q >= self.n_qubits {
+            return Err(format!("quantum: invalid qubit {q}"));
+        }
+        let mask = 1usize << q;
+        let len = self.state.len();
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        for i in 0..len {
+            if i & mask != 0 {
+                continue;
+            }
+            let j = i | mask;
+            match g {
+                QGate::X => {
+                    let t = self.state[i];
+                    self.state[i] = self.state[j];
+                    self.state[j] = t;
+                }
+                QGate::H => {
+                    let a = self.state[i];
+                    let b = self.state[j];
+                    self.state[i] = a.add(b).scale(inv_sqrt2);
+                    self.state[j] = a.sub(b).scale(inv_sqrt2);
+                }
+                QGate::Z => {
+                    self.state[j] = self.state[j].scale(-1.0);
+                }
+                QGate::S => {
+                    let x = self.state[j];
+                    self.state[j] = x.mul(Qc::new(0.0, 1.0));
+                }
+                QGate::Sdg => {
+                    let x = self.state[j];
+                    self.state[j] = x.mul(Qc::new(0.0, -1.0));
+                }
+                QGate::T => {
+                    let f = inv_sqrt2;
+                    let x = self.state[j];
+                    self.state[j] = x.mul(Qc::new(f, f));
+                }
+                QGate::Tdg => {
+                    let f = inv_sqrt2;
+                    let x = self.state[j];
+                    self.state[j] = x.mul(Qc::new(f, -f));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_cx(&mut self, ctrl: usize, tgt: usize) -> Result<(), String> {
+        if ctrl >= self.n_qubits || tgt >= self.n_qubits {
+            return Err("quantum: cx qubit out of range".into());
+        }
+        if ctrl == tgt {
+            return Err("quantum: cx control and target must differ".into());
+        }
+        let cmask = 1usize << ctrl;
+        let tmask = 1usize << tgt;
+        let len = self.state.len();
+        for i in 0..len {
+            if (i & cmask) != 0 && (i & tmask) == 0 {
+                let j = i | tmask;
+                let t = self.state[i];
+                self.state[i] = self.state[j];
+                self.state[j] = t;
+            }
+        }
+        Ok(())
+    }
+
+    fn gate_qubit(&mut self, h: u64, g: QGate) -> Result<(), String> {
+        self.ensure_qubit(h)?;
+        let (q, mut hist) = match self.handles.remove(&h) {
+            Some(QHandle::Qubit { q, hist }) => (q, hist),
+            _ => return Err(format!("quantum: missing qubit handle {h}")),
+        };
+        self.apply_gate(q, g)?;
+        hist.push(g);
+        self.handles.insert(h, QHandle::Qubit { q, hist });
+        Ok(())
+    }
+
+    fn gate_reg(&mut self, h: u64, n: usize, g: QGate) -> Result<(), String> {
+        let qs = self.ensure_reg(h, n)?;
+        for q in qs {
+            self.apply_gate(q, g)?;
+        }
+        Ok(())
+    }
+
+    fn cx_qubits(&mut self, a: u64, b: u64) -> Result<u64, String> {
+        if a == b {
+            return Err("cx: control and target must differ".into());
+        }
+        let qa = self.ensure_qubit(a)?;
+        let qb = self.ensure_qubit(b)?;
+        if qa == qb {
+            return Err("cx: control and target are the same qubit".into());
+        }
+        self.handles.remove(&a);
+        self.handles.remove(&b);
+        self.consumed.insert(a);
+        self.consumed.insert(b);
+        self.apply_cx(qa, qb)?;
+        let h = self.fresh_handle();
+        self.handles.insert(h, QHandle::Reg(vec![qa, qb]));
+        Ok(h)
+    }
+
+    fn cx_reg(&mut self, h: u64, n: usize, c: i64, t: i64) -> Result<(), String> {
+        let qs = self.ensure_reg(h, n)?;
+        if c < 0 || c >= n as i64 || t < 0 || t >= n as i64 {
+            return Err(format!("qreg_cx index out of bounds for QReg<{n}>"));
+        }
+        if c == t {
+            return Err("qreg_cx control and target must differ".into());
+        }
+        self.apply_cx(qs[c as usize], qs[t as usize])
+    }
+
+    fn measure_physical(&mut self, q: usize, rng: &mut u64) -> Result<i64, String> {
+        if q >= self.n_qubits {
+            return Err(format!("quantum: invalid qubit {q}"));
+        }
+        let mask = 1usize << q;
+        let mut p0 = 0.0;
+        let mut p1 = 0.0;
+        for (i, amp) in self.state.iter().enumerate() {
+            if i & mask == 0 {
+                p0 += amp.abs2();
+            } else {
+                p1 += amp.abs2();
+            }
+        }
+        let total = p0 + p1;
+        if total <= 1e-15 {
+            return Err("measure: quantum state has zero norm".into());
+        }
+        let p0_norm = p0 / total;
+        // Always consume the PRNG, including exact 50/50 superpositions.
+        let r = qrand(rng);
+        let outcome = if r < p0_norm { 0i64 } else { 1i64 };
+        let keep = if outcome == 0 { 0 } else { mask };
+        let mut norm = 0.0;
+        for (i, amp) in self.state.iter_mut().enumerate() {
+            if (i & mask) != keep {
+                *amp = Qc::zero();
+            } else {
+                norm += amp.abs2();
+            }
+        }
+        if norm > 0.0 {
+            let inv = 1.0 / norm.sqrt();
+            for (i, amp) in self.state.iter_mut().enumerate() {
+                if (i & mask) == keep {
+                    *amp = amp.scale(inv);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn measure_qubit(&mut self, h: u64, rng: &mut u64) -> Result<i64, String> {
+        let q = self.ensure_qubit(h)?;
+        self.handles.remove(&h);
+        self.consumed.insert(h);
+        let outcome = self.measure_physical(q, rng)?;
+        self.release_physical(q);
+        Ok(outcome)
+    }
+
+    fn measure_reg(&mut self, h: u64, n: usize, idx: i64, rng: &mut u64) -> Result<i64, String> {
+        let qs = self.ensure_reg(h, n)?;
+        if idx < 0 || idx >= n as i64 {
+            return Err(format!("qreg_measure index out of bounds for QReg<{n}>"));
+        }
+        self.handles.remove(&h);
+        self.consumed.insert(h);
+        let outcome = self.measure_physical(qs[idx as usize], rng)?;
+        for q in qs {
+            self.release_physical(q);
+        }
+        Ok(outcome)
+    }
+
+    fn uncompute_qubit(&mut self, h: u64) -> Result<(), String> {
+        match self.handles.get(&h) {
+            Some(QHandle::Qubit { .. }) => {}
+            Some(QHandle::Reg(_)) => return Err("uncompute expects Qubit, found QReg".into()),
+            None => {
+                if self.consumed.contains(&h) {
+                    return Err(format!("uncompute: qubit handle {h} was already consumed"));
+                }
+                return Err(format!("uncompute: unknown qubit handle {h}"));
+            }
+        }
+        let (q, hist) = match self.handles.remove(&h) {
+            Some(QHandle::Qubit { q, hist }) => (q, hist),
+            _ => unreachable!(),
+        };
+        for g in hist.iter().rev() {
+            self.apply_gate(q, g.inverse())?;
+        }
+        self.consumed.insert(h);
+        self.release_physical(q);
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- surface io
@@ -869,11 +1359,13 @@ pub struct Vm {
     /// eviction candidates beyond `gpu_capacity`.
     gpu_lru: Vec<usize>,
     progs: Vec<AneProg>,
+    /// runtime closure instances created by `__closure_new`.
+    closures: Vec<ClosureVal>,
     extern_fns: HashMap<String, ExternCb>,
     witness: Vec<Wit>,
     rng: u64,
-    /// next fresh linear quantum handle
-    q_next: u64,
+    /// linear quantum statevector and handle ownership
+    quantum: QuantumSim,
     sha: String,
     halted: bool,
     result: Option<Val>,
@@ -997,10 +1489,11 @@ impl Vm {
                 .unwrap_or(0),
             gpu_lru: Vec::new(),
             progs,
+            closures: Vec::new(),
             extern_fns: HashMap::new(),
             witness: Vec::new(),
             rng: seed,
-            q_next: 1,
+            quantum: QuantumSim::new(),
             sha: sha.to_string(),
             halted: false,
             result: None,
@@ -2116,7 +2609,45 @@ impl Vm {
                     args.reverse();
                     let callee = self.stack.pop().unwrap();
                     match callee {
-                        Val::Ane(pi) => self.call_ane(pi as usize, args)?,
+                        Val::Ane(h) if h & CLOSURE_TAG != 0 => {
+                            let ci = (h & !CLOSURE_TAG) as usize;
+                            let (fi, caps) = {
+                                let c = self
+                                    .closures
+                                    .get(ci)
+                                    .cloned()
+                                    .ok_or_else(|| format!("invalid closure handle {ci}"))?;
+                                (c.fi, c.captures)
+                            };
+                            let expected = self
+                                .h
+                                .fns
+                                .get(fi as usize)
+                                .ok_or_else(|| format!("closure function {fi} missing"))?
+                                .args
+                                .len();
+                            let want_args = expected.saturating_sub(caps.len());
+                            if args.len() != want_args {
+                                return Err(format!(
+                                    "closure expects {want_args} args, found {}",
+                                    args.len()
+                                ));
+                            }
+                            let total = caps.len() + args.len();
+                            if total > u8::MAX as usize {
+                                return Err("closure argument count exceeds 255".into());
+                            }
+                            for c in caps {
+                                self.stack.push(c);
+                            }
+                            for a in args {
+                                self.stack.push(a);
+                            }
+                            self.do_call(fi, total as u8)?;
+                        }
+                        Val::Ane(pi) if pi & CLOSURE_TAG == 0 => {
+                            self.call_ane(pi as usize, args)?
+                        }
                         v => return Err(format!("call on non-program {}", self.kind(&v))),
                     }
                 }
@@ -2691,6 +3222,7 @@ impl Vm {
             Val::En(_, _, _) => "enum",
             Val::Dfa(_) => "dfa",
             Val::T(_) => "tensor",
+            Val::Ane(h) if *h & CLOSURE_TAG != 0 => "closure",
             Val::Ane(_) => "ane",
             Val::Tok { .. } => "token",
             Val::Peer(_) => "peer",
@@ -2769,6 +3301,7 @@ impl Vm {
                     if data.len() > 4 { ", …" } else { "" }
                 )
             }
+            Val::Ane(h) if *h & CLOSURE_TAG != 0 => "<closure>".into(),
             Val::Ane(i) => format!("<ane {}>", self.progs[*i as usize].name),
             Val::Tok { id, epoch } => format!("token#{id:016x}:e{epoch}"),
             Val::Peer(h) => format!("<peer#{h}>"),
@@ -3808,70 +4341,87 @@ impl Vm {
                 };
                 Ok(Val::I(r))
             }
-            "ancilla" => {
-                let h = self.q_next;
-                self.q_next += 1;
-                Ok(Val::Qubit(h))
-            }
+            "ancilla" => Ok(Val::Qubit(self.quantum.alloc()?)),
             "uncompute" => match &args[0] {
-                Val::Qubit(_) => Ok(Val::Unit),
+                Val::Qubit(h) => {
+                    self.quantum.uncompute_qubit(*h)?;
+                    Ok(Val::Unit)
+                }
                 v => Err(format!("uncompute expects Qubit, found {}", self.kind(v))),
             },
             "measure" => match &args[0] {
-                Val::Qubit(_) => Ok(Val::I(0)),
+                Val::Qubit(h) => {
+                    let mut rng = self.rng;
+                    let out = self.quantum.measure_qubit(*h, &mut rng)?;
+                    self.rng = rng;
+                    Ok(Val::I(out))
+                }
                 v => Err(format!("measure expects Qubit, found {}", self.kind(v))),
             },
-            "x" | "h" | "z" | "s" | "sdg" | "t" | "tdg" => match &args[0] {
-                Val::Qubit(h) => Ok(Val::Qubit(*h)),
-                v => Err(format!(
-                    "{} expects Qubit, found {}",
-                    NATIVE_NAMES[ni as usize],
-                    self.kind(v)
-                )),
-            },
+            "x" | "h" | "z" | "s" | "sdg" | "t" | "tdg" => {
+                let name = NATIVE_NAMES.get(ni as usize).copied().unwrap_or("?");
+                let gate = QGate::from_name(name).ok_or_else(|| format!("unknown quantum gate {name}"))?;
+                match &args[0] {
+                    Val::Qubit(h) => {
+                        self.quantum.gate_qubit(*h, gate)?;
+                        Ok(Val::Qubit(*h))
+                    }
+                    v => Err(format!(
+                        "{name} expects Qubit, found {}",
+                        self.kind(v)
+                    )),
+                }
+            }
             "cx" => match (&args[0], &args[1]) {
-                (Val::Qubit(_), Val::Qubit(_)) => {
-                    let h = self.q_next;
-                    self.q_next += 1;
+                (Val::Qubit(a), Val::Qubit(b)) => {
+                    let h = self.quantum.cx_qubits(*a, *b)?;
                     Ok(Val::QReg(h, 2))
                 }
                 _ => Err("cx expects two Qubit values".into()),
             },
             "qreg_x" | "qreg_h" | "qreg_z" | "qreg_s" | "qreg_sdg" | "qreg_t" | "qreg_tdg" => {
+                let name = NATIVE_NAMES.get(ni as usize).copied().unwrap_or("?");
+                let gate = QGate::from_name(name).ok_or_else(|| format!("unknown quantum gate {name}"))?;
                 match &args[0] {
-                    Val::QReg(h, n) => Ok(Val::QReg(*h, *n)),
+                    Val::QReg(h, n) => {
+                        self.quantum.gate_reg(*h, *n, gate)?;
+                        Ok(Val::QReg(*h, *n))
+                    }
                     v => Err(format!(
-                        "{} expects QReg, found {}",
-                        NATIVE_NAMES[ni as usize],
+                        "{name} expects QReg, found {}",
                         self.kind(v)
                     )),
                 }
             }
             "qreg_cx" => match (&args[0], &args[1], &args[2]) {
                 (Val::QReg(h, n), Val::I(c), Val::I(t)) => {
-                    if *c < 0 || *c >= *n as i64 || *t < 0 || *t >= *n as i64 {
-                        return Err(format!(
-                            "qreg_cx index out of bounds for QReg<{n}>",
-                        ));
-                    }
-                    if c == t {
-                        return Err("qreg_cx control and target must differ".into());
-                    }
+                    self.quantum.cx_reg(*h, *n, *c, *t)?;
                     Ok(Val::QReg(*h, *n))
                 }
                 _ => Err("qreg_cx expects (QReg<N>, i64, i64)".into()),
             },
             "qreg_measure" => match (&args[0], &args[1]) {
-                (Val::QReg(_, n), Val::I(i)) => {
-                    if *i < 0 || *i >= *n as i64 {
-                        return Err(format!(
-                            "qreg_measure index out of bounds for QReg<{n}>"
-                        ));
-                    }
-                    Ok(Val::I(0))
+                (Val::QReg(h, n), Val::I(i)) => {
+                    let mut rng = self.rng;
+                    let out = self.quantum.measure_reg(*h, *n, *i, &mut rng)?;
+                    self.rng = rng;
+                    Ok(Val::I(out))
                 }
                 _ => Err("qreg_measure expects (QReg<N>, i64)".into()),
             },
+            "__closure_new" => {
+                let fi = match args.first() {
+                    Some(Val::I(n)) if *n >= 0 => *n as u32,
+                    _ => return Err("__closure_new expects a function index".into()),
+                };
+                let captures = args.into_iter().skip(1).collect::<Vec<_>>();
+                let idx = self.closures.len() as u32;
+                if idx & CLOSURE_TAG != 0 {
+                    return Err("too many closures".into());
+                }
+                self.closures.push(ClosureVal { fi, captures });
+                Ok(Val::Ane(CLOSURE_TAG | idx))
+            }
             other => Err(format!("unimplemented native {other}")),
         }
     }
@@ -3882,6 +4432,12 @@ impl Vm {
     /// position, rng. The snapshot carries the lineage hash — resume
     /// refuses to wake a body that isn't this one's own.
     fn snapshot(&self, path: &str) -> Result<(), String> {
+        if self.quantum.is_live() {
+            return Err(
+                "snapshot: live quantum state is not serializable; measure or uncompute qubits first"
+                    .into(),
+            );
+        }
         let mut out = Vec::new();
         out.extend_from_slice(b"CYSNP01\0");
         out.extend_from_slice(self.sha.as_bytes());
@@ -3935,6 +4491,17 @@ impl Vm {
             out.extend_from_slice(&(data.len() as u64).to_le_bytes());
             for v in data {
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // closure table: function index + captured values. Captures may
+        // reference heap objects and other closures; their handles are
+        // preserved verbatim and the table restores them on resume.
+        out.extend_from_slice(&(self.closures.len() as u32).to_le_bytes());
+        for c in &self.closures {
+            out.extend_from_slice(&c.fi.to_le_bytes());
+            out.extend_from_slice(&(c.captures.len() as u32).to_le_bytes());
+            for cap in &c.captures {
+                write_val(cap, &mut out, &mut heap, &mut ids);
             }
         }
         // heap section last — the u64 trailer marks its length so the
@@ -4034,10 +4601,24 @@ impl Vm {
             }
             tensors.push((CTy { dt, dims }, data));
         }
+        let nclos = u32::from_le_bytes(take(&buf, &mut pos, 4)?.try_into().unwrap());
+        let mut closures = Vec::new();
+        for _ in 0..nclos {
+            let fi = u32::from_le_bytes(take(&buf, &mut pos, 4)?.try_into().unwrap());
+            let ncap = u32::from_le_bytes(take(&buf, &mut pos, 4)?.try_into().unwrap()) as usize;
+            let mut captures = Vec::with_capacity(ncap);
+            for _ in 0..ncap {
+                let (v, np) = unsnap_val(&buf, pos, &heap_map, self)?;
+                pos = np;
+                captures.push(v);
+            }
+            closures.push(ClosureVal { fi, captures });
+        }
         self.frames = frames;
         self.stack = stack;
         self.globals = globals;
         self.tensors = tensors;
+        self.closures = closures;
         self.witness = witness;
         self.wit("resume", path);
         Ok(())
@@ -4416,4 +4997,144 @@ fn unsnap_heap(
     };
     heap.insert(id, v);
     Ok(p)
+}
+
+#[cfg(test)]
+mod quantum_vm_tests {
+    use super::*;
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    #[test]
+    fn basis_measurement_and_x_gate() {
+        let mut s = QuantumSim::new();
+        let mut rng = 7u64;
+        let q0 = s.alloc().unwrap();
+        assert_eq!(s.measure_qubit(q0, &mut rng).unwrap(), 0);
+        let q1 = s.alloc().unwrap();
+        s.gate_qubit(q1, QGate::X).unwrap();
+        assert_eq!(s.measure_qubit(q1, &mut rng).unwrap(), 1);
+    }
+
+    #[test]
+    fn superposition_collapses_and_normalizes() {
+        let mut s = QuantumSim::new();
+        let mut rng = 11u64;
+        let q = s.alloc().unwrap();
+        s.gate_qubit(q, QGate::H).unwrap();
+        assert!(approx(s.state[0].abs2(), 0.5));
+        assert!(approx(s.state[1].abs2(), 0.5));
+        let outcome = s.measure_qubit(q, &mut rng).unwrap();
+        let want = if outcome == 0 { 0 } else { 1 };
+        assert!(approx(s.state[want].abs2(), 1.0));
+        assert!(approx(s.state[1 - want].abs2(), 0.0));
+    }
+
+    #[test]
+    fn bell_pair_measurement_collapses_correlated_state() {
+        let mut s = QuantumSim::new();
+        let mut rng = 19u64;
+        let a = s.alloc().unwrap();
+        let b = s.alloc().unwrap();
+        s.gate_qubit(a, QGate::H).unwrap();
+        let r = s.cx_qubits(a, b).unwrap();
+        assert!(approx(s.state[0].abs2(), 0.5));
+        assert!(approx(s.state[3].abs2(), 0.5));
+        let outcome = s.measure_reg(r, 2, 0, &mut rng).unwrap();
+        if outcome == 0 {
+            assert!(approx(s.state[0].abs2(), 1.0));
+            assert!(approx(s.state[3].abs2(), 0.0));
+        } else {
+            assert!(approx(s.state[3].abs2(), 1.0));
+            assert!(approx(s.state[0].abs2(), 0.0));
+        }
+    }
+
+    #[test]
+    fn uncompute_reverses_gate_history_and_rejects_consumed() {
+        let mut s = QuantumSim::new();
+        let a = s.alloc().unwrap();
+        s.gate_qubit(a, QGate::H).unwrap();
+        s.gate_qubit(a, QGate::X).unwrap();
+        s.gate_qubit(a, QGate::T).unwrap();
+        s.uncompute_qubit(a).unwrap();
+        assert!(approx(s.state[0].abs2(), 1.0));
+        assert!(approx(s.state[1].abs2(), 0.0));
+        let err = s.uncompute_qubit(a).unwrap_err();
+        assert!(err.contains("already consumed"), "unexpected error: {err}");
+        let mut rng = 3u64;
+        let b = s.alloc().unwrap();
+        assert_eq!(s.measure_qubit(b, &mut rng).unwrap(), 0);
+        let err = s.gate_qubit(b, QGate::X).unwrap_err();
+        assert!(err.contains("already consumed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn qreg_gates_apply_to_every_lane() {
+        let mut s = QuantumSim::new();
+        let mut rng = 23u64;
+        let a = s.alloc().unwrap();
+        let b = s.alloc().unwrap();
+        let r = s.cx_qubits(a, b).unwrap();
+        s.gate_reg(r, 2, QGate::X).unwrap();
+        // X on both lanes maps |00> to |11>
+        assert!(approx(s.state[3].abs2(), 1.0));
+        assert_eq!(s.measure_reg(r, 2, 1, &mut rng).unwrap(), 1);
+    }
+
+    #[test]
+    fn measured_qubits_are_not_live_and_slots_recycle() {
+        let mut s = QuantumSim::new();
+        let mut rng = 5u64;
+        assert!(!s.is_live());
+        for _ in 0..64 {
+            let q = s.alloc().unwrap();
+            assert!(s.is_live());
+            s.gate_qubit(q, QGate::H).unwrap();
+            let _ = s.measure_qubit(q, &mut rng).unwrap();
+            assert!(!s.is_live());
+        }
+        // Sequential alloc/measure must reuse physical slots, not grow them.
+        assert!(s.n_qubits <= 1, "n_qubits grew to {}", s.n_qubits);
+        assert!(MAX_QUANTUM_QUBITS > 22);
+    }
+
+    #[test]
+    fn snapshot_allows_measured_state() {
+        let src = "host fn main() -> i64 { return 0; }\n";
+        let ast = crate::parser::parse(src).unwrap();
+        let ck = crate::typeck::check_all(&ast).unwrap();
+        let host = ck.host.unwrap();
+        let mut vm = Vm::new(&host, Vec::new(), &crate::lower::sha256_hex(src.as_bytes())).unwrap();
+        let mut rng = 7u64;
+        let q = vm.quantum.alloc().unwrap();
+        vm.quantum.gate_qubit(q, QGate::H).unwrap();
+        let _ = vm.quantum.measure_qubit(q, &mut rng).unwrap();
+        assert!(!vm.quantum.is_live());
+        let path = std::env::temp_dir().join(format!("coyote_snap_{}.bin", std::process::id()));
+        vm.snapshot(path.to_str().unwrap())
+            .expect("snapshot after measured qubit must succeed");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn exact_half_probability_measurement_uses_rng() {
+        let mut s = QuantumSim::new();
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut zeros = 0usize;
+        let mut ones = 0usize;
+        for _ in 0..128 {
+            let q = s.alloc().unwrap();
+            s.gate_qubit(q, QGate::H).unwrap();
+            if s.measure_qubit(q, &mut rng).unwrap() == 0 {
+                zeros += 1;
+            } else {
+                ones += 1;
+            }
+            assert!(!s.is_live());
+        }
+        assert!(zeros > 0 && ones > 0, "rng gave all zeros={zeros} ones={ones}");
+    }
 }

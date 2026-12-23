@@ -205,9 +205,16 @@ download `Qwen/Qwen3-0.6B` `model.safetensors` (BF16) from Hugging Face.
 decls, generic-dim fns (`fn ffn<D,F>(x: f16[D]) -> f16[F]`), `@`/`.T`,
 `let`/`var`/`op=`, builtins `relu sigmoid tanh silu softmax rmsnorm mse
 outer`, `grad` reverse-mode AD, `trainable`/`frozen`/`sealed` qualifiers.
-`host fn` bodies: full control flow, structs, vectors, first-class
-program values, and the organism natives — `argmax onehot causal rope_cos
-rope_sin zeros self_token witness die migrate rand`. See
+`host fn` bodies: full control flow, structs, vectors, payload enums,
+rich `match` patterns (literals, ranges, bindings, or-alternatives, nested
+struct patterns, variants), generic host functions (`host fn id<T>(x: T) -> T`)
+with explicit type-parameter metadata, first-class closures (`|x| x + k`,
+including immediate calls and value captures), trait/inherent methods on
+structs, enums, composites, and primitives (`impl Trait for Type` +
+`value.method(args)`), runtime tensor comparisons/conditionals/loops on the
+CPU evaluator (and comparisons/select on the ANE), and first-class program
+values. Host natives include `argmax onehot causal
+rope_cos rope_sin zeros self_token witness die migrate rand`. See
 [SPEC.md](SPEC.md) for the grammar and semantics, [CHARTER.md](CHARTER.md)
 for where it's going.
 

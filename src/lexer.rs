@@ -322,7 +322,7 @@ pub fn lex(src: &str) -> CResult<Vec<Lexed>> {
                 bump(&mut it, &mut line, &mut col);
                 Tok::Or
             } else {
-                return diag("unexpected '|'", l, cl);
+                Tok::Ident("|".to_string())
             }),
             '.' => pushat!(if it.peek() == Some(&'.') {
                 bump(&mut it, &mut line, &mut col);

@@ -7,6 +7,14 @@ pub struct Sp<T> {
     pub col: usize,
 }
 
+/// Structural equality ignores source spans so a canonical formatter can
+/// assert that re-parsing its output produced the same AST.
+impl<T: PartialEq> PartialEq for Sp<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.v == other.v
+    }
+}
+
 pub fn sp<T>(v: T, line: usize, col: usize) -> Sp<T> {
     Sp { v, line, col }
 }
@@ -148,7 +156,7 @@ pub enum IoDir {
     Out,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Decl {
     /// `import "other.cy"` — splice another coyote module's declarations.
     /// `import "other.cy" as m` — splice under namespace `m`: the
@@ -219,9 +227,41 @@ pub enum Decl {
     },
     Fn(Sp<Fn>),
     HostFn(Sp<HFn>),
+    /// `trait Name { fn sig(...); }` — a real AST declaration, not just
+    /// parser-local metadata. `impl` declarations reference these names.
+    Trait(TraitDecl),
+    /// `[trait] impl Trait for Type { ... }` — keeps both the trait
+    /// relationship and the parsed method definitions in the AST.
+    Impl(ImplDecl),
+    /// Generic host function template with explicit type parameters.
+    /// Monomorphized on demand by `hostck`; no synthetic capabilities.
+    GenericHostFn {
+        func: Sp<HFn>,
+        typarams: Vec<Sp<String>>,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodSig {
+    pub name: Sp<String>,
+    pub args: Vec<(Sp<String>, Sp<HTy>)>,
+    pub ret: Option<Sp<HTy>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub name: Sp<String>,
+    pub methods: Vec<TraitMethodSig>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub trait_name: Option<Sp<String>>,
+    pub ty: Sp<HTy>,
+    pub methods: Vec<Sp<HFn>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExternFn {
     pub name: String,
     pub args: Vec<(Sp<String>, Sp<HTy>)>,
@@ -278,7 +318,7 @@ impl Site {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Fn {
     pub name: String,
     /// compute stratum — `fn` is Ane, `gpu fn` is Gpu.
@@ -300,7 +340,7 @@ pub struct Fn {
 /// calls ANE programs as first-class values. Also represents `reflex`
 /// declarations (`is_reflex = true`), which the constitutional checker
 /// forces to be `det`, capability-free, and returning `Reflex`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HFn {
     pub name: String,
     /// `rev host fn` — bijective host function; revck enforces the
@@ -315,17 +355,34 @@ pub struct HFn {
     pub body: Vec<Sp<Stmt>>,
 }
 
-/// A pattern in a `match` arm: `Enum::Variant(a, b)` or `_`.
-#[derive(Debug, Clone)]
+/// A pattern in a `match` arm: literal, enum variant, `_`, or `|` alternatives.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Pat {
     Wildcard(usize, usize),
+    /// A lower-case identifier binds the scrutinee (or a field value).
+    Binding(Sp<String>),
+    LitInt(i64),
+    LitBool(bool),
+    LitStr(String),
+    /// Integer range: `lo..hi` (half-open) or `lo..=hi` (inclusive).
+    Range {
+        lo: Option<i64>,
+        hi: Option<i64>,
+        inclusive: bool,
+    },
     Variant {
         name: Sp<String>,
         binds: Vec<Sp<String>>,
     },
+    /// Struct destructuring with nested patterns: `Point { x: 1, y }`.
+    Struct {
+        name: Sp<String>,
+        fields: Vec<(Sp<String>, Pat)>,
+    },
+    Or(Vec<Pat>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
         name: Sp<String>,
@@ -411,7 +468,7 @@ pub enum AssignOp {
     Xor,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Lit(f64),
     Int(i64),
@@ -445,7 +502,7 @@ pub enum Expr {
     Try(Box<Sp<Expr>>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Index {
     Expr(Sp<Expr>),
     Range(Option<Box<Sp<Expr>>>, Option<Box<Sp<Expr>>>),
@@ -475,7 +532,7 @@ pub enum BinOp {
     Or,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub decls: Vec<Decl>,
 }

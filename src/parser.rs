@@ -2,16 +2,49 @@
 
 use crate::ast::*;
 use crate::lexer::{Lexed, Tok};
-use crate::{diag, CResult};
+use crate::{diag, CResult, Diag};
+use std::collections::{HashMap, HashSet};
 
 pub struct P {
     t: Vec<Lexed>,
     i: usize,
+    closures: Vec<Sp<HFn>>,
+    closure_seq: usize,
+    traits: HashMap<String, Vec<(String, Vec<HTy>, Option<HTy>)>>,
+    /// True while parsing a tensor `rev fn` body: `match`/`while`/
+    /// `break`/`continue` are admitted here and validated by revck.
+    rev_tensor: bool,
 }
 
 impl P {
     pub fn new(t: Vec<Lexed>) -> Self {
-        Self { t, i: 0 }
+        Self { t, i: 0, closures: Vec::new(), closure_seq: 0, traits: HashMap::new(), rev_tensor: false }
+    }
+    fn call_args(&mut self, l: usize, c: usize) -> CResult<(Vec<Sp<Expr>>, Vec<(Sp<String>, Sp<Expr>)>)> {
+        self.expect(&Tok::LParen)?;
+        let mut pos = Vec::new();
+        let mut named = Vec::new();
+        if self.peek() != &Tok::RParen {
+            loop {
+                if let Tok::Ident(n) = self.peek().clone() {
+                    let save = self.i;
+                    self.bump();
+                    if self.eat(&Tok::Eq) {
+                        let e = self.expr()?;
+                        named.push((sp(n, l, c), e));
+                    } else {
+                        self.i = save;
+                        pos.push(self.expr()?);
+                    }
+                } else {
+                    pos.push(self.expr()?);
+                }
+                if self.eat(&Tok::Comma) { continue; }
+                break;
+            }
+        }
+        self.expect(&Tok::RParen)?;
+        Ok((pos, named))
     }
     fn peek(&self) -> &Tok {
         &self.t[self.i].tok
@@ -28,6 +61,17 @@ impl P {
     }
     fn eat(&mut self, t: &Tok) -> bool {
         if self.peek() == t {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn is_pipe(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if s == "|")
+    }
+    fn eat_pipe(&mut self) -> bool {
+        if self.is_pipe() {
             self.bump();
             true
         } else {
@@ -115,6 +159,21 @@ impl P {
                 HTy::Map(Box::new(kt.v), Box::new(vt.v))
             }
             Tok::Det => HTy::Det(Box::new(self.hty()?.v)),
+            Tok::Fn => {
+                self.expect(&Tok::LParen)?;
+                let mut args = Vec::new();
+                if self.peek() != &Tok::RParen {
+                    loop {
+                        args.push(self.hty()?.v);
+                        if self.eat(&Tok::Comma) { continue; }
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                self.expect(&Tok::Arrow)?;
+                let ret = self.hty()?;
+                HTy::AneFn(args, Box::new(ret.v))
+            }
             Tok::Ident(s) => match s.as_str() {
                 "i64" => {
                     if self.peek() == &Tok::LBracket {
@@ -353,7 +412,40 @@ impl P {
                 Tok::Dot => {
                     self.bump();
                     let f = self.ident()?;
-                    e = sp(Expr::Field(Box::new(e), f), l, c);
+                    if self.peek() == &Tok::LParen {
+                        // `recv.method(args...)` — UFCS: desugar to
+                        // `method(recv, args...)`.
+                        let (mut pos, named) = self.call_args(l, c)?;
+                        pos.insert(0, e);
+                        e = sp(Expr::Call(f.v, pos, named), l, c);
+                    } else {
+                        e = sp(Expr::Field(Box::new(e), f), l, c);
+                    }
+                }
+                Tok::LParen => {
+                    // Immediate closure call: `(|x| x + 1)(3)`. The closure
+                    // literal lowers to `__closure_N(captures...)`; tag call
+                    // arguments as `__argK` named entries so hostck can tell
+                    // captures from call arguments without a new Expr variant.
+                    if let Expr::Call(cname, caps, named) = &e.v {
+                        if cname.starts_with("__closure_") && named.is_empty() {
+                            let (args, cn) = self.call_args(l, c)?;
+                            if !cn.is_empty() {
+                                return diag("closure calls use positional arguments", l, c);
+                            }
+                            let tagged: Vec<(Sp<String>, Sp<Expr>)> = args
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, a)| {
+                                    let (al, ac) = (a.line, a.col);
+                                    (sp(format!("__arg{i}"), al, ac), a)
+                                })
+                                .collect();
+                            e = sp(Expr::Call(cname.clone(), caps.clone(), tagged), l, c);
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 Tok::LBracket => {
                     self.bump();
@@ -456,6 +548,8 @@ impl P {
                 self.expect(&Tok::RParen)?;
                 Ok(sp(Expr::Uncall(name.v, args), l, c))
             }
+            Tok::Or => self.closure_expr(l, c, true),
+            Tok::Ident(s) if s == "|" => self.closure_expr(l, c, false),
             Tok::Ident(s) => {
                 let is_struct_lit = self.peek() == &Tok::LBrace
                     && !s.contains("::")
@@ -521,6 +615,330 @@ impl P {
         }
     }
 
+    fn pat_primary(&mut self) -> CResult<Pat> {
+        let (l, c) = self.at();
+        match self.bump() {
+            Tok::Ident(s) if s == "_" => Ok(Pat::Wildcard(l, c)),
+            Tok::Ident(s) => {
+                if self.eat(&Tok::LBrace) {
+                    let mut fields = Vec::new();
+                    while self.peek() != &Tok::RBrace && self.peek() != &Tok::Eof {
+                        let fname = self.ident()?;
+                        let p = if self.eat(&Tok::Colon) {
+                            self.pattern()?
+                        } else if let Some(rest) = fname.v.strip_prefix("_") {
+                            if rest.is_empty() {
+                                Pat::Wildcard(fname.line, fname.col)
+                            } else {
+                                Pat::Binding(sp(rest.to_string(), fname.line, fname.col))
+                            }
+                        } else {
+                            Pat::Binding(fname.clone())
+                        };
+                        fields.push((fname, p));
+                        if self.eat(&Tok::Comma) { continue; }
+                        break;
+                    }
+                    self.expect(&Tok::RBrace)?;
+                    return Ok(Pat::Struct { name: sp(s, l, c), fields });
+                }
+                let mut binds = Vec::new();
+                if self.eat(&Tok::LParen) {
+                    if self.peek() != &Tok::RParen {
+                        loop {
+                            binds.push(self.ident()?);
+                            if self.eat(&Tok::Comma) { continue; }
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    return Ok(Pat::Variant { name: sp(s, l, c), binds });
+                }
+                // A bare lower-case identifier binds; an upper-case/enum name
+                // remains a unit-variant pattern (`E::C` or `C`).
+                if s.chars().next().map(|ch| ch.is_lowercase()).unwrap_or(false) && !s.contains("::") {
+                    Ok(Pat::Binding(sp(s, l, c)))
+                } else {
+                    Ok(Pat::Variant { name: sp(s, l, c), binds })
+                }
+            }
+            Tok::Int(n) => {
+                if self.eat(&Tok::DotDot) {
+                    let inclusive = self.eat(&Tok::Eq);
+                    let hi = match self.bump() {
+                        Tok::Int(h) => Some(h),
+                        t => return diag(format!("expected range end, found {t:?}"), l, c),
+                    };
+                    Ok(Pat::Range { lo: Some(n), hi, inclusive })
+                } else {
+                    Ok(Pat::LitInt(n))
+                }
+            }
+            Tok::DotDot => {
+                let inclusive = self.eat(&Tok::Eq);
+                let hi = match self.bump() {
+                    Tok::Int(h) => Some(h),
+                    t => return diag(format!("expected range end, found {t:?}"), l, c),
+                };
+                Ok(Pat::Range { lo: None, hi, inclusive })
+            }
+            Tok::Minus => match self.bump() {
+                Tok::Int(n) => {
+                    if self.eat(&Tok::DotDot) {
+                        let inclusive = self.eat(&Tok::Eq);
+                        let hi = match self.bump() {
+                            Tok::Int(h) => Some(h),
+                            t => return diag(format!("expected range end, found {t:?}"), l, c),
+                        };
+                        Ok(Pat::Range { lo: Some(-n), hi, inclusive })
+                    } else {
+                        Ok(Pat::LitInt(-n))
+                    }
+                }
+                t => diag(format!("expected integer after `-` in pattern, found {t:?}"), l, c),
+            },
+            Tok::True => Ok(Pat::LitBool(true)),
+            Tok::False => Ok(Pat::LitBool(false)),
+            Tok::Str(s) => Ok(Pat::LitStr(s)),
+            t => diag(
+                format!("expected pattern (literal, `Enum::Variant`, `_`, or `|` alternatives), found {t:?}"),
+                l,
+                c,
+            ),
+        }
+    }
+    fn pattern(&mut self) -> CResult<Pat> {
+        let first = self.pat_primary()?;
+        if self.is_pipe() {
+            let mut alts = vec![first];
+            while self.eat_pipe() {
+                alts.push(self.pat_primary()?);
+            }
+            Ok(Pat::Or(alts))
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn closure_expr(&mut self, l: usize, c: usize, zero_args: bool) -> CResult<Sp<Expr>> {
+        let mut params: Vec<(Sp<String>, Option<Sp<HTy>>)> = Vec::new();
+        if !zero_args {
+            if !self.is_pipe() {
+                loop {
+                    let pn = self.ident()?;
+                    let pt = if self.eat(&Tok::Colon) { Some(self.hty()?) } else { None };
+                    params.push((pn, pt));
+                    if self.eat(&Tok::Comma) { continue; }
+                    break;
+                }
+            }
+            if !self.eat_pipe() {
+                let (l, c) = self.at();
+                return diag("expected `|` after closure parameters", l, c);
+            }
+        }
+        let body: Vec<Sp<Stmt>> = if self.peek() == &Tok::LBrace {
+            let mut b = self.block(true)?;
+            if let Some(last) = b.last_mut() {
+                if let Stmt::Expr(e) = &last.v {
+                    let e = e.clone();
+                    let (el, ec) = (last.line, last.col);
+                    *last = sp(Stmt::Return(Some(e)), el, ec);
+                }
+            }
+            b
+        } else {
+            let e = self.expr()?;
+            let (el, ec) = (e.line, e.col);
+            vec![sp(Stmt::Return(Some(e)), el, ec)]
+        };
+        let mut bound: HashSet<String> = params.iter().map(|(n, _)| n.v.clone()).collect();
+        let mut free: Vec<String> = Vec::new();
+        fv_stmts(&body, &mut bound, &mut free);
+        let captures = free;
+        let name = format!("__closure_{}", self.closure_seq);
+        self.closure_seq += 1;
+        let mut hargs: Vec<(Sp<String>, Sp<HTy>)> = Vec::new();
+        for cap in &captures {
+            hargs.push((sp(cap.clone(), l, c), sp(HTy::I64, l, c)));
+        }
+        for (pn, pt) in params {
+            let at = pt.unwrap_or_else(|| sp(HTy::Struct("__infer".into()), pn.line, pn.col));
+            hargs.push((pn, at));
+        }
+        let hfn = HFn {
+            name: name.clone(),
+            rev: false,
+            args: hargs,
+            ret: None,
+            det: DetMode::Auto,
+            caps: None,
+            is_reflex: false,
+            body: body.clone(),
+        };
+        self.closures.push(sp(hfn, l, c));
+        let cargs: Vec<Sp<Expr>> = captures
+            .iter()
+            .map(|cap| sp(Expr::Ident(cap.clone()), l, c))
+            .collect();
+        Ok(sp(Expr::Call(name, cargs, Vec::new()), l, c))
+    }
+
+    fn trait_decl(&mut self, l: usize, c: usize) -> CResult<TraitDecl> {
+        let name = self.ident()?;
+        self.expect(&Tok::LBrace)?;
+        let mut methods = Vec::new();
+        while self.peek() != &Tok::RBrace && self.peek() != &Tok::Eof {
+            if self.peek() == &Tok::Host { self.bump(); }
+            self.expect(&Tok::Fn)?;
+            let mname = self.ident()?;
+            self.expect(&Tok::LParen)?;
+            let mut args = Vec::new();
+            if self.peek() != &Tok::RParen {
+                loop {
+                    let an = self.ident()?;
+                    self.expect(&Tok::Colon)?;
+                    let at = self.hty()?;
+                    args.push((an, at));
+                    if self.eat(&Tok::Comma) { continue; }
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen)?;
+            let ret = if self.eat(&Tok::Arrow) { Some(self.hty()?) } else { None };
+            self.eat(&Tok::Semi);
+            methods.push(TraitMethodSig { name: mname, args, ret });
+        }
+        self.expect(&Tok::RBrace)?;
+        if self.traits.contains_key(&name.v) {
+            return diag(format!("duplicate trait `{}`", name.v), l, c);
+        }
+        let meta: Vec<(String, Vec<HTy>, Option<HTy>)> = methods
+            .iter()
+            .map(|m| {
+                (
+                    m.name.v.clone(),
+                    m.args.iter().map(|(_, t)| t.v.clone()).collect(),
+                    m.ret.as_ref().map(|t| t.v.clone()),
+                )
+            })
+            .collect();
+        self.traits.insert(name.v.clone(), meta);
+        Ok(TraitDecl { name, methods })
+    }
+
+    fn impl_decl(&mut self, l: usize, c: usize) -> CResult<Vec<Decl>> {
+        let (trait_ctx, ty) = if matches!(self.peek(), Tok::LBracket | Tok::LBrace) {
+            // inherent impl on a composite type, e.g. `impl [i64] { ... }`
+            (None, self.hty()?)
+        } else {
+            let first = self.ident()?;
+            if self.eat(&Tok::For) {
+                let target_hty = self.hty()?;
+                let tms = self.traits.get(&first.v).cloned().ok_or(()).map_err(|_| Diag {
+                    msg: format!("unknown trait `{}` in impl", first.v),
+                    line: first.line,
+                    col: first.col,
+                })?;
+                (Some((first.clone(), tms)), target_hty)
+            } else {
+                // inherent impl: `impl Type { ... }` — includes primitives.
+                let (tl, tc) = (first.line, first.col);
+                (None, sp(hty_from_name(&first.v), tl, tc))
+            }
+        };
+        let target = ty.v.clone();
+        let ty_name = hty_key(&target);
+        self.expect(&Tok::LBrace)?;
+        let mut methods: Vec<Sp<HFn>> = Vec::new();
+        let mut seen = HashSet::new();
+        while self.peek() != &Tok::RBrace && self.peek() != &Tok::Eof {
+            if self.peek() == &Tok::Host { self.bump(); }
+            self.expect(&Tok::Fn)?;
+            let (ml, mc) = self.at();
+            let mname = self.ident()?.v;
+            self.expect(&Tok::LParen)?;
+            let mut args = Vec::new();
+            if self.peek() != &Tok::RParen {
+                loop {
+                    let an = self.ident()?;
+                    self.expect(&Tok::Colon)?;
+                    let at = self.hty()?;
+                    args.push((an, at));
+                    if self.eat(&Tok::Comma) { continue; }
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen)?;
+            let ret = if self.eat(&Tok::Arrow) { Some(self.hty()?) } else { None };
+            let caps = if self.eat(&Tok::Cap) {
+                let mut cs = Vec::new();
+                if self.peek() != &Tok::LBrace {
+                    cs.push(self.cap_name()?);
+                    while self.eat(&Tok::Comma) { cs.push(self.cap_name()?); }
+                }
+                Some(cs)
+            } else { None };
+            let body = self.block(true)?;
+            if !seen.insert(mname.clone()) {
+                return diag(format!("duplicate impl method `{mname}`"), ml, mc);
+            }
+            let got_args: Vec<HTy> = args.iter().map(|(_, t)| t.v.clone()).collect();
+            if got_args.first() != Some(&target) {
+                return diag(
+                    format!("method `{mname}` must take `self: {}` as its first argument", ty_name),
+                    ml,
+                    mc,
+                );
+            }
+            if let Some((tr, tms)) = &trait_ctx {
+                let Some(sig) = tms.iter().find(|(n, _, _)| n == &mname) else {
+                    return diag(format!("method `{mname}` is not required by trait `{}`", tr.v), ml, mc);
+                };
+                let want_args: Vec<HTy> = sig.1.iter().map(|t| subst_self_hty(t, &target)).collect();
+                if got_args != want_args {
+                    return diag(
+                        format!("method `{mname}` signature does not match trait `{}`", tr.v),
+                        ml,
+                        mc,
+                    );
+                }
+                let want_ret = sig.2.as_ref().map(|t| subst_self_hty(t, &target));
+                let got_ret = ret.as_ref().map(|t| t.v.clone());
+                if got_ret != want_ret {
+                    return diag(format!("method `{mname}` return type does not match trait `{}`", tr.v), ml, mc);
+                }
+            }
+            methods.push(sp(HFn {
+                name: format!("{}::{}", ty_name, mname),
+                rev: false,
+                args,
+                ret,
+                det: DetMode::Auto,
+                caps,
+                is_reflex: false,
+                body,
+            }, ml, mc));
+        }
+        self.expect(&Tok::RBrace)?;
+        if let Some((tr, tms)) = &trait_ctx {
+            if seen.len() != tms.len() {
+                for (need, _, _) in tms {
+                    if !seen.contains(need) {
+                        return diag(format!("impl `{} for {}` is missing method `{need}`", tr.v, ty_name), l, c);
+                    }
+                }
+            }
+        }
+        let mut out = vec![Decl::Impl(ImplDecl {
+            trait_name: trait_ctx.map(|(tr, _)| tr),
+            ty: ty.clone(),
+            methods: methods.clone(),
+        })];
+        out.extend(methods.into_iter().map(Decl::HostFn));
+        Ok(out)
+    }
+
     // ---- statements ----
 
     /// `{ stmt* }` — a block in the current stratum.
@@ -537,9 +955,11 @@ impl P {
     fn stmt(&mut self, host: bool) -> CResult<Sp<Stmt>> {
         let (l, c) = self.at();
         match self.peek().clone() {
-            // `if` is allowed through: `.. fi` makes it a reversible
-            // dual-branch; a plain `if` is rejected later by typeck.
-            Tok::Match | Tok::While | Tok::For | Tok::Break | Tok::Continue if !host => {
+            // `if` and `for` are allowed through in the tensor stratum;
+            // typeck folds constant forms and accepts runtime boundaries.
+            // `match`/`while`/`break`/`continue` are admitted in tensor
+            // `rev fn` bodies for revck/gateproof lowering.
+            Tok::Match | Tok::While | Tok::Break | Tok::Continue if !host && !self.rev_tensor => {
                 diag("control flow is host-stratum — wrap it in `host fn`", l, c)
             }
             Tok::Switch => {
@@ -597,36 +1017,7 @@ impl P {
                 self.expect(&Tok::LBrace)?;
                 let mut arms = Vec::new();
                 while self.peek() != &Tok::RBrace && self.peek() != &Tok::Eof {
-                    let (pl, pc) = self.at();
-                    let pat = match self.bump() {
-                        Tok::Ident(s) if s == "_" => Pat::Wildcard(pl, pc),
-                        Tok::Ident(s) => {
-                            let mut binds = Vec::new();
-                            if self.eat(&Tok::LParen) {
-                                if self.peek() != &Tok::RParen {
-                                    loop {
-                                        binds.push(self.ident()?);
-                                        if self.eat(&Tok::Comma) {
-                                            continue;
-                                        }
-                                        break;
-                                    }
-                                }
-                                self.expect(&Tok::RParen)?;
-                            }
-                            Pat::Variant {
-                                name: sp(s, pl, pc),
-                                binds,
-                            }
-                        }
-                        t => {
-                            return diag(
-                                format!("expected pattern (`Enum::Variant` or `_`), found {t:?}"),
-                                pl,
-                                pc,
-                            )
-                        }
-                    };
+                    let pat = self.pattern()?;
                     self.expect(&Tok::FatArrow)?;
                     let body = if self.peek() == &Tok::LBrace {
                         self.block(host)?
@@ -894,7 +1285,10 @@ impl P {
         } else {
             None
         };
+        let prev_rev = self.rev_tensor;
+        self.rev_tensor = matches!(target, crate::ast::Target::Rev);
         let body = self.block(false)?;
+        self.rev_tensor = prev_rev;
         Ok(sp(
             Fn {
                 name,
@@ -913,7 +1307,7 @@ impl P {
 
     /// `host [det|stoch] fn name(arg: hty, ...) [-> hty] [cap c1, c2] { stmt* }`
     /// `rev host fn` — the reversible host stratum (caller passes `rev`).
-    fn host_fn_decl(&mut self, pre_det: DetMode, rev: bool) -> CResult<Sp<HFn>> {
+    fn host_fn_decl(&mut self, pre_det: DetMode, rev: bool) -> CResult<(Sp<HFn>, Vec<Sp<String>>)> {
         let (l, c) = self.at(); // at `host`
         self.expect(&Tok::Host)?;
         let det = if pre_det != DetMode::Auto {
@@ -927,6 +1321,15 @@ impl P {
         };
         self.expect(&Tok::Fn)?;
         let name = self.ident()?.v;
+        let mut typarams: Vec<Sp<String>> = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                typarams.push(self.ident()?);
+                if self.eat(&Tok::Comma) { continue; }
+                break;
+            }
+            self.expect(&Tok::Gt)?;
+        }
         self.expect(&Tok::LParen)?;
         let mut args = Vec::new();
         if self.peek() != &Tok::RParen {
@@ -962,7 +1365,7 @@ impl P {
             None
         };
         let body = self.block(true)?;
-        Ok(sp(
+        Ok((sp(
             HFn {
                 name,
                 rev,
@@ -975,7 +1378,7 @@ impl P {
             },
             l,
             c,
-        ))
+        ), typarams))
     }
 
     /// `reflex name(arg: hty, ...) [-> Reflex] { stmt* }` — an audited
@@ -1075,7 +1478,9 @@ impl P {
                 {
                     // `rev host fn` — the reversible host stratum.
                     self.bump();
-                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Auto, true)?));
+                    let (f, tp) = self.host_fn_decl(DetMode::Auto, true)?;
+                    if tp.is_empty() { decls.push(Decl::HostFn(f)); }
+                    else { decls.push(Decl::GenericHostFn { func: f, typarams: tp }); }
                 }
                 Tok::Rev => decls.push(Decl::Fn(
                     self.fn_decl_target(crate::ast::Site::Local, crate::ast::Target::Rev)?,
@@ -1119,14 +1524,22 @@ impl P {
                     self.expect(&Tok::RBrace)?;
                     decls.push(Decl::Treaty { name, allow, deny });
                 }
-                Tok::Host => decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Auto, false)?)),
+                Tok::Host => {
+                    let (f, tp) = self.host_fn_decl(DetMode::Auto, false)?;
+                    if tp.is_empty() { decls.push(Decl::HostFn(f)); }
+                    else { decls.push(Decl::GenericHostFn { func: f, typarams: tp }); }
+                }
                 Tok::Det => {
                     self.bump();
-                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Det, false)?));
+                    let (f, tp) = self.host_fn_decl(DetMode::Det, false)?;
+                    if tp.is_empty() { decls.push(Decl::HostFn(f)); }
+                    else { decls.push(Decl::GenericHostFn { func: f, typarams: tp }); }
                 }
                 Tok::Stoch => {
                     self.bump();
-                    decls.push(Decl::HostFn(self.host_fn_decl(DetMode::Stoch, false)?));
+                    let (f, tp) = self.host_fn_decl(DetMode::Stoch, false)?;
+                    if tp.is_empty() { decls.push(Decl::HostFn(f)); }
+                    else { decls.push(Decl::GenericHostFn { func: f, typarams: tp }); }
                 }
                 Tok::Reflex => decls.push(Decl::HostFn(self.reflex_decl()?)),
                 Tok::Extern => {
@@ -1181,6 +1594,15 @@ impl P {
                         l,
                         c,
                     )));
+                }
+                Tok::Ident(s) if s == "trait" => {
+                    self.bump();
+                    let td = self.trait_decl(l, c)?;
+                    decls.push(Decl::Trait(td));
+                }
+                Tok::Ident(s) if s == "impl" => {
+                    self.bump();
+                    decls.extend(self.impl_decl(l, c)?);
                 }
                 Tok::Struct => {
                     self.bump();
@@ -1370,7 +1792,161 @@ impl P {
                 t => return diag(format!("expected declaration, found {t:?}"), l, c),
             }
         }
+        decls.extend(self.closures.drain(..).map(Decl::HostFn));
         Ok(Program { decls })
+    }
+}
+
+fn hty_from_name(s: &str) -> HTy {
+    match s {
+        "i64" => HTy::I64,
+        "u32" => HTy::U32,
+        "u64" => HTy::U64,
+        "i128" => HTy::I128,
+        "u128" => HTy::U128,
+        "f64" => HTy::F64,
+        "bool" => HTy::Bool,
+        "str" => HTy::Str,
+        "unit" => HTy::Unit,
+        "token" => HTy::Token,
+        "dfa" => HTy::Dfa,
+        "peer" => HTy::Peer,
+        "Qubit" => HTy::Qubit,
+        _ => HTy::Struct(s.to_string()),
+    }
+}
+
+fn hty_key(t: &HTy) -> String {
+    match t {
+        HTy::I64 => "i64".into(),
+        HTy::U32 => "u32".into(),
+        HTy::U64 => "u64".into(),
+        HTy::I128 => "i128".into(),
+        HTy::U128 => "u128".into(),
+        HTy::F64 => "f64".into(),
+        HTy::Bool => "bool".into(),
+        HTy::Str => "str".into(),
+        HTy::Unit => "unit".into(),
+        HTy::Token => "token".into(),
+        HTy::Dfa => "dfa".into(),
+        HTy::Peer => "peer".into(),
+        HTy::Qubit => "Qubit".into(),
+        HTy::QReg(n) => format!("QReg<{n}>"),
+        HTy::Struct(s) => s.clone(),
+        HTy::Vec(t) => format!("[{}]", hty_key(t)),
+        HTy::Map(k, v) => format!("{{{}: {}}}", hty_key(k), hty_key(v)),
+        HTy::AneFn(a, r) => format!(
+            "ane({}) -> {}",
+            a.iter().map(hty_key).collect::<Vec<_>>().join(", "),
+            hty_key(r)
+        ),
+        HTy::Tensor(t) => {
+            let dims = t.dims.iter().map(|d| match d {
+                Dim::Lit(n) => n.to_string(),
+                Dim::Name(s) => s.clone(),
+            }).collect::<Vec<_>>().join(", ");
+            if let Some(v) = &t.dt_var { format!("{v}[{dims}]") }
+            else { format!("{:?}[{dims}]", t.dt).to_lowercase() }
+        }
+        HTy::Det(t) => format!("det {}", hty_key(t)),
+    }
+}
+
+fn subst_self_hty(t: &HTy, target: &HTy) -> HTy {
+    match t {
+        HTy::Struct(s) if s == "Self" => target.clone(),
+        HTy::Vec(x) => HTy::Vec(Box::new(subst_self_hty(x, target))),
+        HTy::Map(k, v) => HTy::Map(Box::new(subst_self_hty(k, target)), Box::new(subst_self_hty(v, target))),
+        HTy::AneFn(a, r) => HTy::AneFn(
+            a.iter().map(|x| subst_self_hty(x, target)).collect(),
+            Box::new(subst_self_hty(r, target)),
+        ),
+        HTy::Det(x) => HTy::Det(Box::new(subst_self_hty(x, target))),
+        other => other.clone(),
+    }
+}
+
+fn fv_add(name: &str, bound: &HashSet<String>, out: &mut Vec<String>) {
+    if !name.starts_with("__closure_") && !bound.contains(name) && !out.iter().any(|x| x == name) {
+        out.push(name.to_string());
+    }
+}
+fn fv_expr(e: &Sp<Expr>, bound: &HashSet<String>, out: &mut Vec<String>) {
+    match &e.v {
+        Expr::Ident(s) => fv_add(s, bound, out),
+        Expr::VecLit(xs) => for x in xs { fv_expr(x, bound, out); },
+        Expr::MapLit(xs) => for (k, v) in xs { fv_expr(k, bound, out); fv_expr(v, bound, out); },
+        Expr::StructLit(_, fs) => for (_, v) in fs { fv_expr(v, bound, out); },
+        Expr::Unary(_, a) | Expr::Transpose(a) | Expr::Try(a) | Expr::Field(a, _) => fv_expr(a, bound, out),
+        Expr::Bin(_, a, b) => { fv_expr(a, bound, out); fv_expr(b, bound, out); }
+        Expr::Call(_, args, named) => {
+            for a in args { fv_expr(a, bound, out); }
+            for (_, a) in named { fv_expr(a, bound, out); }
+        }
+        Expr::Uncall(_, args) => for a in args { fv_expr(a, bound, out); },
+        Expr::Index(base, idxs) => {
+            fv_expr(base, bound, out);
+            for ix in idxs {
+                match &ix.v {
+                    Index::Expr(x) => fv_expr(x, bound, out),
+                    Index::Range(a, b) => {
+                        if let Some(x) = a { fv_expr(x, bound, out); }
+                        if let Some(x) = b { fv_expr(x, bound, out); }
+                    }
+                }
+            }
+        }
+        Expr::Lit(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => {}
+    }
+}
+fn fv_pat_binds(p: &Pat, bound: &mut HashSet<String>) {
+    match p {
+        Pat::Binding(b) => { bound.insert(b.v.clone()); }
+        Pat::Variant { binds, .. } => for b in binds { bound.insert(b.v.clone()); },
+        Pat::Struct { fields, .. } => for (_, q) in fields { fv_pat_binds(q, bound); },
+        Pat::Or(ps) => for q in ps { fv_pat_binds(q, bound); },
+        _ => {}
+    }
+}
+fn fv_stmts(stmts: &[Sp<Stmt>], bound: &mut HashSet<String>, out: &mut Vec<String>) {
+    for s in stmts {
+        match &s.v {
+            Stmt::Let { name, expr, .. } => { fv_expr(expr, bound, out); bound.insert(name.v.clone()); }
+            Stmt::Assign { expr, .. } => fv_expr(expr, bound, out),
+            Stmt::Store { target, expr, .. } => { fv_expr(target, bound, out); fv_expr(expr, bound, out); }
+            Stmt::If { cond, then, els } => {
+                fv_expr(cond, bound, out);
+                let mut b = bound.clone(); fv_stmts(then, &mut b, out);
+                let mut b = bound.clone(); fv_stmts(els, &mut b, out);
+            }
+            Stmt::RevIf { test, assertion, then, els } => {
+                fv_expr(test, bound, out); fv_expr(assertion, bound, out);
+                let mut b = bound.clone(); fv_stmts(then, &mut b, out);
+                let mut b = bound.clone(); fv_stmts(els, &mut b, out);
+            }
+            Stmt::Swap { left, right } => { fv_expr(left, bound, out); fv_expr(right, bound, out); }
+            Stmt::Uncall { args, .. } => for a in args { fv_expr(a, bound, out); },
+            Stmt::Match { expr, arms } => {
+                fv_expr(expr, bound, out);
+                for (p, body) in arms {
+                    let mut b = bound.clone();
+                    fv_pat_binds(p, &mut b);
+                    fv_stmts(body, &mut b, out);
+                }
+            }
+            Stmt::While { cond, body } => {
+                fv_expr(cond, bound, out);
+                let mut b = bound.clone(); fv_stmts(body, &mut b, out);
+            }
+            Stmt::For { var, lo, hi, body } => {
+                fv_expr(lo, bound, out); fv_expr(hi, bound, out);
+                let mut b = bound.clone(); b.insert(var.v.clone());
+                fv_stmts(body, &mut b, out);
+            }
+            Stmt::Break | Stmt::Continue => {}
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => fv_expr(e, bound, out),
+            Stmt::Return(None) => {}
+        }
     }
 }
 
@@ -1538,6 +2114,38 @@ fn decl_name_mut<'a>(d: &'a mut Decl) -> Option<&'a mut String> {
     }
 }
 
+fn collect_pat_locals(p: &Pat, out: &mut std::collections::HashSet<String>) {
+    match p {
+        Pat::Binding(b) => { out.insert(b.v.clone()); }
+        Pat::Variant { binds, .. } => for b in binds { out.insert(b.v.clone()); },
+        Pat::Struct { fields, .. } => for (_, q) in fields { collect_pat_locals(q, out); },
+        Pat::Or(ps) => for q in ps { collect_pat_locals(q, out); },
+        _ => {}
+    }
+}
+
+fn rename_pat(p: &mut Pat, map: &std::collections::HashMap<String, String>) {
+    match p {
+        Pat::Struct { name, fields } => {
+            if let Some((pre, rest)) = name.v.split_once("::") {
+                if let Some(n) = map.get(pre) { name.v = format!("{n}::{rest}"); }
+            } else if let Some(n) = map.get(&name.v) { name.v = n.clone(); }
+            for (_, q) in fields { rename_pat(q, map); }
+        }
+        Pat::Variant { name, .. } => {
+            if let Some((pre, rest)) = name.v.split_once("::") {
+                if let Some(n) = map.get(pre) {
+                    name.v = format!("{n}::{rest}");
+                }
+            } else if let Some(n) = map.get(&name.v) {
+                name.v = n.clone();
+            }
+        }
+        Pat::Or(ps) => for q in ps { rename_pat(q, map); },
+        _ => {}
+    }
+}
+
 fn collect_locals(stmts: &[Sp<Stmt>], out: &mut std::collections::HashSet<String>) {
     for s in stmts {
         match &s.v {
@@ -1557,11 +2165,7 @@ fn collect_locals(stmts: &[Sp<Stmt>], out: &mut std::collections::HashSet<String
             Stmt::While { body, .. } => collect_locals(body, out),
             Stmt::Match { arms, .. } => {
                 for (p, body) in arms {
-                    if let Pat::Variant { binds, .. } = p {
-                        for b in binds {
-                            out.insert(b.v.clone());
-                        }
-                    }
+                    collect_pat_locals(p, out);
                     collect_locals(body, out);
                 }
             }
@@ -1652,16 +2256,7 @@ fn rename_stmt(
         Stmt::Match { expr, arms } => {
             rename_expr(expr, map, locals);
             for (p, body) in arms {
-                if let Pat::Variant { name, .. } = p {
-                    // `Enum::Variant` — rename the enum's namespace prefix
-                    if let Some((pre, _)) = name.v.split_once("::") {
-                        if let Some(n) = map.get(pre) {
-                            name.v = format!("{}::{}", n, name.v.split("::").nth(1).unwrap());
-                        }
-                    } else if let Some(n) = map.get(&name.v) {
-                        name.v = n.clone();
-                    }
-                }
+                rename_pat(p, map);
                 for s in body {
                     rename_stmt(s, map, locals);
                 }

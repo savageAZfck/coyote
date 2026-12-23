@@ -160,12 +160,7 @@ fn parse_plan_cache(text: &str, src_sha: &str) -> Option<lower::MilOut> {
     let mil_sha = lines.next()?.strip_prefix("mil_sha ")?.to_string();
     let rd_ty = |dt: &str, ds: &str| -> Option<CTy> {
         Some(CTy {
-            dt: match dt {
-                "f16" => DType::F16,
-                "f32" => DType::F32,
-                "i32" => DType::I32,
-                _ => DType::Q4,
-            },
+            dt: DType::parse(dt)?,
             dims: ds
                 .split(',')
                 .filter(|s| !s.is_empty())
@@ -1051,5 +1046,27 @@ pub extern "C" fn bad_apple_ane_position(h: *mut c_void) -> i32 {
     } else {
         let h = unsafe { &*(h as *const BadAppleAneHandle) };
         h.pos as i32
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    #[test]
+    fn plan_cache_preserves_every_dtype() {
+        let plan = concat!(
+            "CYPLAN1\n",
+            "src_sha deadbeef\n",
+            "mil_sha cafebabe\n",
+            "input x i64 4 1\n",
+            "state kv kv_k q4 8,8\n",
+            "output y f32 4\n",
+        );
+        let out = parse_plan_cache(plan, "deadbeef").expect("cache should parse");
+        assert_eq!(out.inputs[0].1.dt, ast::DType::I64);
+        assert_eq!(out.states[0].2.dt, ast::DType::Q4);
+        assert_eq!(out.output.1.dt, ast::DType::F32);
+        assert!(parse_plan_cache(&plan.replace("i64", "bogus"), "deadbeef").is_none());
     }
 }

@@ -294,7 +294,20 @@ impl<'a> Evaluator<'a> {
                     Val::V(v) => Val::V(v.iter().map(|x| -x).collect()),
                 })
             }
-            TExpr::Unary(UnOp::Not, _) => diag("eval: `!` is host-stratum", 0, 0),
+            TExpr::Unary(UnOp::Not, a) => {
+                let n = e.ty.numel().max(1) as usize;
+                let v = self.expr(a)?;
+                let out: Vec<f32> = v
+                    .vec(n)
+                    .iter()
+                    .map(|&x| if x == 0.0 { 1.0 } else { 0.0 })
+                    .collect();
+                if e.ty.is_scalar() {
+                    Ok(Val::S(out[0] as f64))
+                } else {
+                    Ok(Val::V(out))
+                }
+            }
             TExpr::Bin(op, a, b) => {
                 let n = e.ty.numel().max(1) as usize;
                 match op {
@@ -539,7 +552,67 @@ impl<'a> Evaluator<'a> {
                         };
                         Ok(Val::V(x.iter().zip(&y).map(|(&a, &b)| f(a, b)).collect()))
                     }
-                    _ => diag("eval: comparisons unsupported", 0, 0),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                        let x = self.expr(a)?;
+                        let y = self.expr(b)?;
+                        let xv = x.vec(n);
+                        let yv = y.vec(n);
+                        let ints = a.ty.dt == DType::I64 && b.ty.dt == DType::I64;
+                        let xi = if ints { Some(lanes_to_ints(&xv)?) } else { None };
+                        let yi = if ints { Some(lanes_to_ints(&yv)?) } else { None };
+                        let mut out = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let truth = if let (Some(xi), Some(yi)) = (&xi, &yi) {
+                                match op {
+                                    BinOp::Eq => xi[i] == yi[i],
+                                    BinOp::Ne => xi[i] != yi[i],
+                                    BinOp::Lt => xi[i] < yi[i],
+                                    BinOp::Gt => xi[i] > yi[i],
+                                    BinOp::Le => xi[i] <= yi[i],
+                                    BinOp::Ge => xi[i] >= yi[i],
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                match op {
+                                    BinOp::Eq => xv[i] == yv[i],
+                                    BinOp::Ne => xv[i] != yv[i],
+                                    BinOp::Lt => xv[i] < yv[i],
+                                    BinOp::Gt => xv[i] > yv[i],
+                                    BinOp::Le => xv[i] <= yv[i],
+                                    BinOp::Ge => xv[i] >= yv[i],
+                                    _ => unreachable!(),
+                                }
+                            };
+                            out.push(if truth { 1.0 } else { 0.0 });
+                        }
+                        if e.ty.is_scalar() {
+                            Ok(Val::S(out[0] as f64))
+                        } else {
+                            Ok(Val::V(out))
+                        }
+                    }
+                    BinOp::And | BinOp::Or => {
+                        let x = self.expr(a)?.vec(n);
+                        let y = self.expr(b)?.vec(n);
+                        let out: Vec<f32> = x
+                            .iter()
+                            .zip(&y)
+                            .map(|(&x, &y)| {
+                                let truth = if matches!(op, BinOp::And) {
+                                    x != 0.0 && y != 0.0
+                                } else {
+                                    x != 0.0 || y != 0.0
+                                };
+                                if truth { 1.0 } else { 0.0 }
+                            })
+                            .collect();
+                        if e.ty.is_scalar() {
+                            Ok(Val::S(out[0] as f64))
+                        } else {
+                            Ok(Val::V(out))
+                        }
+                    }
+                    _ => diag("eval: unsupported binary op", 0, 0),
                 }
             }
             TExpr::Transpose(inner) => {
@@ -556,6 +629,78 @@ impl<'a> Evaluator<'a> {
             TExpr::Call(name, args, _) => {
                 if name == "__ret" {
                     return self.expr(&args[0]);
+                }
+                if name == "__broadcast" {
+                    let n = e.ty.numel().max(1) as usize;
+                    let v = self.expr(&args[0])?;
+                    return Ok(Val::V(v.vec(n)));
+                }
+                if name == "__index" {
+                    let base = self.expr(&args[0])?.vec(args[0].ty.numel().max(1) as usize);
+                    let idx = self.expr(&args[1])?.vec(1)[0];
+                    if !idx.is_finite() || idx.fract() != 0.0 {
+                        return diag("runtime tensor index must be an integer", 0, 0);
+                    }
+                    let i = idx as i64;
+                    if i < 0 || i as usize >= base.len() {
+                        return diag(format!("runtime tensor index {i} out of bounds"), 0, 0);
+                    }
+                    return Ok(Val::S(base[i as usize] as f64));
+                }
+                if name == "__select" {
+                    let cond = self.expr(&args[0])?;
+                    if let Val::S(c) = cond {
+                        return if c != 0.0 {
+                            self.expr(&args[1])
+                        } else {
+                            self.expr(&args[2])
+                        };
+                    }
+                    let n = e.ty.numel().max(1) as usize;
+                    let cv = cond.vec(n);
+                    let tv = self.expr(&args[1])?.vec(n);
+                    let ev = self.expr(&args[2])?.vec(n);
+                    let mut out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        out.push(if cv[i] != 0.0 { tv[i] } else { ev[i] });
+                    }
+                    return Ok(Val::V(out));
+                }
+                if name == "__for" {
+                    let lo = self.expr(&args[0])?.vec(1)[0];
+                    let hi = self.expr(&args[1])?.vec(1)[0];
+                    let var = match &args[3].e {
+                        TExpr::Ident(s) => s.clone(),
+                        _ => return diag("internal: __for missing loop variable", 0, 0),
+                    };
+                    if !lo.is_finite() || !hi.is_finite() || lo.fract() != 0.0 || hi.fract() != 0.0 {
+                        return diag("runtime tensor `for` bounds must be integers", 0, 0);
+                    }
+                    let mut last = Val::S(0.0);
+                    let prev = self.env.last().and_then(|m| m.get(&var).cloned());
+                    let mut i = lo as i64;
+                    let end = hi as i64;
+                    while i < end {
+                        self.env.last_mut().unwrap().insert(var.clone(), Val::S(i as f64));
+                        if let TExpr::Block(stmts, tail) = &args[2].e {
+                            for s in stmts {
+                                self.stmt(s)?;
+                            }
+                            last = self.expr(tail)?;
+                        } else {
+                            last = self.expr(&args[2])?;
+                        }
+                        i += 1;
+                    }
+                    match prev {
+                        Some(v) => {
+                            self.env.last_mut().unwrap().insert(var, v);
+                        }
+                        None => {
+                            self.env.last_mut().unwrap().remove(&var);
+                        }
+                    }
+                    return Ok(last);
                 }
                 if name == "gather" || name == "embed" {
                     let synth = Typed {
@@ -732,6 +877,14 @@ impl<'a> Evaluator<'a> {
                     if let TIndex::Range(lo, hi) = idxs[0] {
                         let v = self.expr(base)?.vec(base.ty.numel() as usize);
                         return Ok(Val::V(v[lo as usize..hi as usize].to_vec()));
+                    }
+                    if let TIndex::Lit(i) = idxs[0] {
+                        let v = self.expr(base)?.vec(base.ty.numel() as usize);
+                        let i = i as usize;
+                        if i >= v.len() {
+                            return diag("eval: index out of bounds", 0, 0);
+                        }
+                        return Ok(Val::V(vec![v[i]]));
                     }
                 }
                 if base.ty.dims.len() == 2 && idxs.len() == 1 {

@@ -96,18 +96,36 @@ a return. `reflex name(args) -> Reflex { ... }` declares an audited
 zero-capability arc.
 
 ```ebnf
-hostfn  = "host" ("det"|"stoch")? "fn" ident "(" hargs ")" ("->" hty)? "{" hstmts "}"
+hostfn  = "host" ("det"|"stoch")? "fn" ident generic? "(" hargs ")" ("->" hty)? "{" hstmts "}"
+trait   = "trait" ident "{" ("fn" ident "(" hargs ")" ("->" hty)? ";")* "}"
+impl    = "impl" ident ("for" ident)? "{" (hostfn | fn)* "}"
 hty     = i64 | f64 | bool | str | unit | token | dfa | hty tensor
         | "[" hty "]"        // vec      | "{" hty ":" hty "}"  // map
         | structName         | "ane(" htys ") ->" hty
+        | "fn(" htys ") ->" hty             // closure / host function value
 hstmt   = let | var | assign | if | for | while | match | return
         | witness | migrate | call | expr
 ```
 
-- `let`/`var` — immutable/mutable bindings. `x[i]`, `s.field`, `enum`
-  patterns in `match`.
+- `let`/`var` — immutable/mutable bindings. `x[i]`, `s.field`, and
+  `match` patterns support integer/negative-integer/bool/string literals,
+  ranges, bindings, nested struct patterns, enum variants, `|` alternatives,
+  and `_`. Traits and `impl` blocks are represented as AST declarations;
+  methods dispatch on structs, enums, composites, and primitive/vec/map
+  receivers. Tensor functions support runtime comparisons, tensor `if`
+  selection, and runtime-bound `for` loops on the CPU evaluator; constant
+  bounds still unroll.
+- Generic host functions (`host fn id<T>(x: T) -> T`) monomorphize from
+  call-site argument types, including vec, map, and function types.
+- Closures (`|x| x + k`, `|x: T| { ... }`, `|| expr`) capture by value and
+  are first-class values of type `fn(T, ...) -> R`.
+- Methods use receiver-first dispatch: `recv.method(args)` calls the
+  matching `impl Type { ... }` / `impl Trait for Type { ... }` method (or a
+  free function named `method(recv, args...)`). Traits are statically
+  checked for required methods and signatures.
 - Programs are values: `let f = affine;` then `f(x)` or passed as
-  `ane(f16[64]) -> f16[64]` arguments.
+  `ane(f16[64]) -> f16[64]` arguments. Host functions and closures are
+  values too.
 - `self_token()` — the organism's witnessed identity `(id, epoch)`.
 - `witness(tag, val)` — appends a hash-chained entry to the log
   (`witness.jsonl` in the build dir).

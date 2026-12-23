@@ -152,6 +152,7 @@ pub const NATIVE_NAMES: &[&str] = &[
     "qreg_tdg", // (QReg<N>) -> QReg<N>
     "qreg_cx", // (QReg<N>, i64 ctrl, i64 tgt) -> QReg<N>
     "qreg_measure", // (QReg<N>, i64 idx) -> i64 — measure consumes the register
+    "__closure_new", // (i64 fn_idx, captures...) -> closure value (internal)
 ];
 
 /// natives that are pure functions of their arguments — no effects,
@@ -334,6 +335,14 @@ pub struct HProgram {
     pub treaties: HashMap<String, (Vec<String>, Vec<String>)>,
 }
 
+#[derive(Clone, Default)]
+struct GenEffects {
+    caps: Vec<(String, usize, usize)>,
+    stoch: Option<(String, usize, usize)>,
+    steer: Option<(String, usize, usize)>,
+    callees: Vec<(usize, usize, usize)>,
+}
+
 struct Hk {
     fns: HashMap<String, u32>,
     fndecl: Vec<HFn>,
@@ -360,6 +369,24 @@ struct Hk {
     direct_caps: Vec<Vec<(String, usize, usize)>>,
     direct_stoch: Vec<Option<(String, usize, usize)>>,
     direct_steering: Vec<Option<(String, usize, usize)>>,
+    /// unique counter for `?` try/propagate hoisted temporaries.
+    try_seq: usize,
+    /// active generic type substitution while checking a generic instance.
+    gmap: HashMap<String, RTy>,
+    /// closure templates hoisted by the parser (`__closure_N`).
+    closure_templates: HashMap<String, Sp<HFn>>,
+    /// generic host fn templates: name -> (template, type parameter names).
+    generic_decls: HashMap<String, (Sp<HFn>, Vec<String>)>,
+    /// number of ordinary host fns; synthetic instances append after them.
+    base_nfns: usize,
+    /// synthetic closure/generic function bodies emitted at the end of HProgram.fns.
+    extra_fns: Vec<HFnT>,
+    /// recursion guard for generic instantiation.
+    generic_depth: usize,
+    /// monomorphic instances keyed by (generic name, concrete arg types).
+    generic_cache: HashMap<(String, Vec<String>), u32>,
+    /// effects recorded while checking each generic instance.
+    generic_effects: HashMap<u32, GenEffects>,
 }
 
 #[derive(Clone, Debug)]
@@ -381,6 +408,108 @@ fn lookup<'a>(env: &'a HEnv, n: &str) -> Option<&'a HBind> {
 
 fn lookup_mut<'a>(env: &'a mut HEnv, n: &str) -> Option<&'a mut HBind> {
     env.iter_mut().rev().find_map(|s| s.get_mut(n))
+}
+
+fn closure_lit_ty(e: &Expr) -> Option<RTy> {
+    match e {
+        Expr::Int(_) => Some(RTy::I64),
+        Expr::Lit(_) => Some(RTy::F64),
+        Expr::Str(_) => Some(RTy::Str),
+        Expr::Bool(_) => Some(RTy::Bool),
+        Expr::Unary(UnOp::Neg, inner) => match &inner.v {
+            Expr::Int(_) => Some(RTy::I64),
+            Expr::Lit(_) => Some(RTy::F64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn closure_hints_expr(e: &Sp<Expr>, params: &HashSet<String>, hints: &mut HashMap<String, RTy>) {
+    match &e.v {
+        Expr::Bin(op, a, b) => {
+            let check = |side: &Sp<Expr>, other: &Sp<Expr>, hints: &mut HashMap<String, RTy>| {
+                if let Expr::Ident(n) = &side.v {
+                    if params.contains(n) && !hints.contains_key(n) {
+                        if let Some(t) = closure_lit_ty(&other.v) {
+                            let ok = match (&t, op) {
+                                (RTy::Str, BinOp::Add | BinOp::Eq | BinOp::Ne) => true,
+                                (RTy::F64, _) => true,
+                                (RTy::I64, _) => true,
+                                (RTy::Bool, BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or) => true,
+                                _ => false,
+                            };
+                            if ok {
+                                hints.insert(n.clone(), t);
+                            }
+                        }
+                    }
+                }
+            };
+            check(a, b, hints);
+            check(b, a, hints);
+            closure_hints_expr(a, params, hints);
+            closure_hints_expr(b, params, hints);
+        }
+        Expr::Unary(_, a) | Expr::Transpose(a) | Expr::Try(a) | Expr::Field(a, _) => {
+            closure_hints_expr(a, params, hints)
+        }
+        Expr::Call(_, args, named) => {
+            for a in args { closure_hints_expr(a, params, hints); }
+            for (_, a) in named { closure_hints_expr(a, params, hints); }
+        }
+        Expr::Uncall(_, args) => for a in args { closure_hints_expr(a, params, hints); },
+        Expr::VecLit(xs) => for x in xs { closure_hints_expr(x, params, hints); },
+        Expr::MapLit(xs) => for (k, v) in xs {
+            closure_hints_expr(k, params, hints);
+            closure_hints_expr(v, params, hints);
+        },
+        Expr::StructLit(_, fs) => for (_, v) in fs { closure_hints_expr(v, params, hints); },
+        Expr::Index(base, idxs) => {
+            closure_hints_expr(base, params, hints);
+            for ix in idxs {
+                if let Index::Expr(x) = &ix.v { closure_hints_expr(x, params, hints); }
+            }
+        }
+        _ => {}
+    }
+}
+fn closure_hints_stmts(stmts: &[Sp<Stmt>], params: &HashSet<String>, hints: &mut HashMap<String, RTy>) {
+    for s in stmts {
+        match &s.v {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => closure_hints_expr(expr, params, hints),
+            Stmt::Store { target, expr, .. } => {
+                closure_hints_expr(target, params, hints);
+                closure_hints_expr(expr, params, hints);
+            }
+            Stmt::If { cond, then, els } => {
+                closure_hints_expr(cond, params, hints);
+                closure_hints_stmts(then, params, hints);
+                closure_hints_stmts(els, params, hints);
+            }
+            Stmt::While { cond, body } => {
+                closure_hints_expr(cond, params, hints);
+                closure_hints_stmts(body, params, hints);
+            }
+            Stmt::For { lo, hi, body, .. } => {
+                closure_hints_expr(lo, params, hints);
+                closure_hints_expr(hi, params, hints);
+                closure_hints_stmts(body, params, hints);
+            }
+            Stmt::Match { expr, arms } => {
+                closure_hints_expr(expr, params, hints);
+                for (_, body) in arms { closure_hints_stmts(body, params, hints); }
+            }
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => closure_hints_expr(e, params, hints),
+            _ => {}
+        }
+    }
+}
+
+fn flatten_pat(p: &Pat, out: &mut Vec<Pat>) {
+    match p {
+        Pat::Or(ps) => for q in ps { flatten_pat(q, out); },
+        other => out.push(other.clone()),
+    }
 }
 
 fn bind(env: &mut HEnv, name: &str, ty: RTy, mutable: bool) {
@@ -470,6 +599,145 @@ fn merge_if_linear(before: &HEnv, then_env: &HEnv, else_env: &HEnv, env: &mut HE
     Ok(())
 }
 
+/// Replace the innermost/leftmost `Expr::Try` in `e` with a temporary
+/// identifier and return the removed `Try` expression for hoisting into a
+/// synthetic `let tmp = inner?;` statement. Returns `None` when no `Try`
+/// remains in this expression.
+fn hoist_try_in_expr(e: &mut Sp<Expr>, tmp: &str) -> Option<Sp<Expr>> {
+    if let Expr::Try(inner) = &mut e.v {
+        // Hoist any nested try first so the synthetic let has a clean RHS.
+        if let Some(t) = hoist_try_in_expr(inner, tmp) {
+            return Some(t);
+        }
+        let l = e.line;
+        let c = e.col;
+        let old = std::mem::replace(&mut e.v, Expr::Ident(tmp.to_string()));
+        let inner = match old {
+            Expr::Try(inner) => inner,
+            _ => unreachable!(),
+        };
+        return Some(sp(Expr::Try(inner), l, c));
+    }
+    match &mut e.v {
+        Expr::VecLit(items) => {
+            for it in items.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(it, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Expr::MapLit(items) => {
+            for (k, v) in items.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(k, tmp) {
+                    return Some(t);
+                }
+                if let Some(t) = hoist_try_in_expr(v, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Expr::StructLit(_, fields) => {
+            for (_, v) in fields.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(v, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Expr::Unary(_, x) | Expr::Transpose(x) | Expr::Field(x, _) => hoist_try_in_expr(x, tmp),
+        Expr::Bin(_, a, b) => {
+            hoist_try_in_expr(a, tmp).or_else(|| hoist_try_in_expr(b, tmp))
+        }
+        Expr::Call(_, pos, named) => {
+            for a in pos.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(a, tmp) {
+                    return Some(t);
+                }
+            }
+            for (_, a) in named.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(a, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Expr::Uncall(_, args) => {
+            for a in args.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(a, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Expr::Index(base, idxs) => {
+            if let Some(t) = hoist_try_in_expr(base, tmp) {
+                return Some(t);
+            }
+            for ix in idxs.iter_mut() {
+                match &mut ix.v {
+                    Index::Expr(x) => {
+                        if let Some(t) = hoist_try_in_expr(x, tmp) {
+                            return Some(t);
+                        }
+                    }
+                    Index::Range(a, b) => {
+                        if let Some(x) = a.as_mut() {
+                            if let Some(t) = hoist_try_in_expr(x, tmp) {
+                                return Some(t);
+                            }
+                        }
+                        if let Some(x) = b.as_mut() {
+                            if let Some(t) = hoist_try_in_expr(x, tmp) {
+                                return Some(t);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Hoist a `?` out of expressions evaluated at the current statement scope.
+/// Nested statement blocks are left for their own `stmts()` pass, so their
+/// bindings remain in the right arm scope.
+fn hoist_try_in_stmt(s: &mut Sp<Stmt>, tmp: &str) -> Option<Sp<Expr>> {
+    match &mut s.v {
+        Stmt::Let { expr, .. }
+        | Stmt::Assign { expr, .. }
+        | Stmt::Expr(expr)
+        | Stmt::Return(Some(expr)) => hoist_try_in_expr(expr, tmp),
+        Stmt::Return(None) | Stmt::Break | Stmt::Continue => None,
+        Stmt::Store { target, expr, .. } => {
+            hoist_try_in_expr(target, tmp).or_else(|| hoist_try_in_expr(expr, tmp))
+        }
+        Stmt::If { cond, .. }
+        | Stmt::While { cond, .. }
+        | Stmt::Match { expr: cond, .. } => hoist_try_in_expr(cond, tmp),
+        Stmt::RevIf { test, assertion, .. } => {
+            hoist_try_in_expr(test, tmp).or_else(|| hoist_try_in_expr(assertion, tmp))
+        }
+        Stmt::For { lo, hi, .. } => {
+            hoist_try_in_expr(lo, tmp).or_else(|| hoist_try_in_expr(hi, tmp))
+        }
+        Stmt::Uncall { args, .. } => {
+            for a in args.iter_mut() {
+                if let Some(t) = hoist_try_in_expr(a, tmp) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Stmt::Swap { left, right } => {
+            hoist_try_in_expr(left, tmp).or_else(|| hoist_try_in_expr(right, tmp))
+        }
+    }
+}
+
 impl Hk {
     fn show(&self, t: &RTy) -> String {
         t.show(&self.structs, &self.enums)
@@ -524,6 +792,9 @@ impl Hk {
             // enforced by the provenance pass, not a distinct type.
             HTy::Det(inner) => self.resolve(inner, l, c)?,
             HTy::Struct(name) => {
+                if let Some(t) = self.gmap.get(name) {
+                    return Ok(t.clone());
+                }
                 if let Some(i) = self.structs.iter().position(|(n, _)| n == name) {
                     RTy::Struct(i as u32)
                 } else if let Some(i) = self.enums.iter().position(|(n, _)| n == name) {
@@ -549,11 +820,34 @@ impl Hk {
         Some((ei as u32, vi as u32, ptys))
     }
 
+    fn expr_expected(
+        &mut self,
+        e: &Sp<Expr>,
+        env: &mut HEnv,
+        loops: usize,
+        expected: Option<&RTy>,
+    ) -> CResult<HT> {
+        if let Expr::Call(n, pos, named) = &e.v {
+            if n.starts_with("__closure_") {
+                if named.is_empty() {
+                    return self.closure_expr(n, pos, env, loops, e.line, e.col, expected);
+                }
+                if named.iter().all(|(k, _)| k.v.starts_with("__arg")) {
+                    let cl = self.closure_expr(n, pos, env, loops, e.line, e.col, expected)?;
+                    let call_args: Vec<Sp<Expr>> = named.iter().map(|(_, a)| a.clone()).collect();
+                    return self.call_closure_value(cl, &call_args, env, loops, e.line, e.col);
+                }
+                return diag("closures use positional arguments", e.line, e.col);
+            }
+        }
+        self.expr(e, env, loops)
+    }
+
     fn expr(&mut self, e: &Sp<Expr>, env: &mut HEnv, loops: usize) -> CResult<HT> {
         let _ = loops;
         let (l, c) = (e.line, e.col);
         match &e.v {
-            Expr::Try(_) => diag("`?` is only valid in let position — `let x = expr?`", l, c),
+            Expr::Try(_) => diag("`?` could not be desugared in this expression position", l, c),
             Expr::Int(n) => Ok(HT {
                 e: HE::I64(*n),
                 ty: RTy::I64,
@@ -946,6 +1240,17 @@ impl Hk {
                 }
             }
             Expr::Call(name, pos, named) => {
+                if name.starts_with("__closure_") {
+                    if named.is_empty() {
+                        return self.closure_expr(name, pos, env, loops, l, c, None);
+                    }
+                    if named.iter().all(|(k, _)| k.v.starts_with("__arg")) {
+                        let cl = self.closure_expr(name, pos, env, loops, l, c, None)?;
+                        let call_args: Vec<Sp<Expr>> = named.iter().map(|(_, a)| a.clone()).collect();
+                        return self.call_closure_value(cl, &call_args, env, loops, l, c);
+                    }
+                    return diag("closures use positional arguments", l, c);
+                }
                 if !named.is_empty() {
                     return diag("host calls are positional — no named args", l, c);
                 }
@@ -1138,6 +1443,282 @@ impl Hk {
         }
     }
 
+    fn closure_expr(
+        &mut self,
+        name: &str,
+        pos: &[Sp<Expr>],
+        env: &mut HEnv,
+        loops: usize,
+        l: usize,
+        c: usize,
+        expected: Option<&RTy>,
+    ) -> CResult<HT> {
+        let tpl = self
+            .closure_templates
+            .get(name)
+            .cloned()
+            .ok_or(()) .map_err(|_| Diag {
+                msg: format!("unknown closure template `{name}`"),
+                line: l,
+                col: c,
+            })?;
+        let ncaptures = pos.len();
+        if ncaptures > tpl.v.args.len() {
+            return diag("closure capture count mismatch", l, c);
+        }
+        let mut targs: Vec<HT> = Vec::new();
+        let mut capture_binds: Vec<(String, RTy)> = Vec::new();
+        for (i, ae) in pos.iter().enumerate() {
+            let t = self.expr(ae, env, loops)?;
+            if is_linear(&t.ty) {
+                return diag(
+                    "linear value cannot be captured by a closure",
+                    ae.line,
+                    ae.col,
+                );
+            }
+            capture_binds.push((tpl.v.args[i].0.v.clone(), t.ty.clone()));
+            targs.push(t);
+        }
+        let exp_args = match expected {
+            Some(RTy::AneFn(a, _)) => Some(a.clone()),
+            _ => None,
+        };
+        let pnames: HashSet<String> = tpl
+            .v
+            .args
+            .iter()
+            .skip(ncaptures)
+            .map(|(n, _)| n.v.clone())
+            .collect();
+        let mut hints: HashMap<String, RTy> = HashMap::new();
+        closure_hints_stmts(&tpl.v.body, &pnames, &mut hints);
+        let mut param_specs: Vec<(String, RTy)> = Vec::new();
+        for (pi, (an, aty)) in tpl.v.args.iter().skip(ncaptures).enumerate() {
+            let infer = matches!(&aty.v, HTy::Struct(s) if s == "__infer");
+            let rt = if infer {
+                exp_args
+                    .as_ref()
+                    .and_then(|a| a.get(pi))
+                    .cloned()
+                    .or_else(|| hints.get(&an.v).cloned())
+                    .unwrap_or(RTy::I64)
+            } else {
+                self.resolve(&aty.v, aty.line, aty.col)?
+            };
+            param_specs.push((an.v.clone(), rt));
+        }
+        let mut cenv: HEnv = vec![HashMap::new()];
+        for (cn, ct) in &capture_binds {
+            bind(&mut cenv, cn, ct.clone(), false);
+        }
+        for (pn, pt) in &param_specs {
+            bind(&mut cenv, pn, pt.clone(), false);
+            if lookup(&cenv, pn).map(|b| is_linear(&b.ty)).unwrap_or(false) {
+                return diag("closure parameter cannot be linear", l, c);
+            }
+        }
+        let mut hs_body: Vec<HS> = Vec::new();
+        let ret: RTy;
+        let body = &tpl.v.body;
+        let unit = RTy::Unit;
+        if body.len() == 1 && matches!(&body[0].v, Stmt::Return(Some(_))) {
+            let Stmt::Return(Some(e)) = &body[0].v else { unreachable!() };
+            let te = self.expr(e, &mut cenv, loops)?;
+            ret = te.ty.clone();
+            hs_body.push(HS::Return(Some(te)));
+        } else if body.is_empty() {
+            ret = RTy::Unit;
+        } else {
+            // Compile every statement in order. Early `return`s are legal in
+            // a block closure; only the final non-return statement needs to
+            // establish the result type (unit unless it is a tail return).
+            let mut inferred_ret: Option<RTy> = None;
+            for (idx, s) in body.iter().enumerate() {
+                let is_last = idx + 1 == body.len();
+                match &s.v {
+                    Stmt::Return(Some(e)) => {
+                        let te = self.expr(e, &mut cenv, loops)?;
+                        if is_last { inferred_ret = Some(te.ty.clone()); }
+                        hs_body.push(HS::Return(Some(te)));
+                    }
+                    Stmt::Return(None) => {
+                        if is_last { inferred_ret = Some(RTy::Unit); }
+                        hs_body.push(HS::Return(None));
+                    }
+                    _ => {
+                        hs_body.push(self.stmt(s, &mut cenv, &unit, loops)?);
+                        if is_last {
+                            // A block ending in `if`/`match` can still return a
+                            // value on every path; otherwise it is unit.
+                            if matches!(s.v, Stmt::If { .. } | Stmt::Match { .. }) {
+                                inferred_ret = Some(match expected {
+                                    Some(RTy::AneFn(_, er)) => (**er).clone(),
+                                    _ => RTy::Unit,
+                                });
+                            } else {
+                                inferred_ret = Some(RTy::Unit);
+                            }
+                        }
+                    }
+                }
+            }
+            ret = inferred_ret.unwrap_or(RTy::Unit);
+        }
+        check_linear_consumed(&cenv, l, c)?;
+        if ret != RTy::Unit && !definitely_returns(&hs_body) {
+            return diag("closure may reach its end without returning a value", l, c);
+        }
+        if let Some(RTy::AneFn(_, er)) = expected {
+            if ret != **er {
+                return diag(
+                    format!(
+                        "closure returns {}, expected {}",
+                        self.show(&ret),
+                        self.show(er)
+                    ),
+                    l,
+                    c,
+                );
+            }
+        }
+        let fi = (self.base_nfns + self.extra_fns.len()) as u32;
+        let mut fn_args: Vec<(String, RTy)> = capture_binds.clone();
+        fn_args.extend(param_specs.iter().cloned());
+        self.extra_fns.push(HFnT {
+            name: format!("{name}__inst"),
+            args: fn_args,
+            ret: ret.clone(),
+            is_reflex: false,
+            det: true,
+            caps: Vec::new(),
+            body: hs_body,
+        });
+        let ni = NATIVE_NAMES
+            .iter()
+            .position(|n| *n == "__closure_new")
+            .ok_or(()) .map_err(|_| Diag { msg: "closure native missing".into(), line: l, col: c })? as u32;
+        let mut nargs = vec![HT { e: HE::I64(fi as i64), ty: RTy::I64 }];
+        nargs.extend(targs);
+        let ptypes: Vec<RTy> = param_specs.into_iter().map(|(_, t)| t).collect();
+        Ok(HT {
+            e: HE::Native(ni, nargs),
+            ty: RTy::AneFn(ptypes, Box::new(ret)),
+        })
+    }
+
+    fn call_closure_value(
+        &mut self,
+        callee: HT,
+        args: &[Sp<Expr>],
+        env: &mut HEnv,
+        loops: usize,
+        l: usize,
+        c: usize,
+    ) -> CResult<HT> {
+        let (pargs, pret) = match &callee.ty {
+            RTy::AneFn(a, r) => (a.clone(), (**r).clone()),
+            other => {
+                return diag(
+                    format!("cannot call value of type {}", self.show(other)),
+                    l,
+                    c,
+                )
+            }
+        };
+        if args.len() != pargs.len() {
+            return diag(
+                format!("closure expects {} args, found {}", pargs.len(), args.len()),
+                l,
+                c,
+            );
+        }
+        let mut targs = Vec::new();
+        for (i, (want, ae)) in pargs.iter().zip(args.iter()).enumerate() {
+            let t = self.expr_expected(ae, env, loops, Some(want))?;
+            if &t.ty != want {
+                return diag(
+                    format!(
+                        "closure arg {i} wants {}, found {}",
+                        self.show(want),
+                        self.show(&t.ty)
+                    ),
+                    ae.line,
+                    ae.col,
+                );
+            }
+            targs.push(t);
+        }
+        Ok(HT {
+            e: HE::CallDyn(Box::new(callee), targs),
+            ty: pret,
+        })
+    }
+
+    fn unify_generic(
+        &self,
+        decl: &HTy,
+        actual: &RTy,
+        params: &[String],
+        map: &mut HashMap<String, RTy>,
+        l: usize,
+        c: usize,
+    ) -> CResult<()> {
+        match decl {
+            HTy::Struct(s) if params.iter().any(|p| p == s) => {
+                if let Some(prev) = map.get(s) {
+                    if prev != actual {
+                        return diag(
+                            format!(
+                                "generic type `{s}` bound to both {} and {}",
+                                self.show(prev),
+                                self.show(actual)
+                            ),
+                            l,
+                            c,
+                        );
+                    }
+                } else {
+                    map.insert(s.clone(), actual.clone());
+                }
+                Ok(())
+            }
+            HTy::Vec(t) => match actual {
+                RTy::Vec(a) => self.unify_generic(t, a, params, map, l, c),
+                _ => diag(
+                    format!("generic parameter wants a vec, found {}", self.show(actual)),
+                    l,
+                    c,
+                ),
+            },
+            HTy::Map(k, v) => match actual {
+                RTy::Map(ka, va) => {
+                    self.unify_generic(k, ka, params, map, l, c)?;
+                    self.unify_generic(v, va, params, map, l, c)
+                }
+                _ => diag(
+                    format!("generic parameter wants a map, found {}", self.show(actual)),
+                    l,
+                    c,
+                ),
+            },
+            HTy::Det(t) => self.unify_generic(t, actual, params, map, l, c),
+            HTy::AneFn(a, r) => match actual {
+                RTy::AneFn(aa, rr) => {
+                    if a.len() != aa.len() {
+                        return diag("generic function arity mismatch", l, c);
+                    }
+                    for (x, y) in a.iter().zip(aa.iter()) {
+                        self.unify_generic(x, y, params, map, l, c)?;
+                    }
+                    self.unify_generic(r, rr, params, map, l, c)
+                }
+                _ => diag("generic function type mismatch", l, c),
+            },
+            _ => Ok(()),
+        }
+    }
+
     fn call(
         &mut self,
         name: &str,
@@ -1147,6 +1728,160 @@ impl Hk {
         l: usize,
         c: usize,
     ) -> CResult<HT> {
+        // generic host fn? instantiate on demand with inferred type arguments.
+        if let Some((tpl, params)) = self.generic_decls.get(name).cloned() {
+            if pos.len() != tpl.v.args.len() {
+                return diag(
+                    format!("{name} expects {} args, found {}", tpl.v.args.len(), pos.len()),
+                    l,
+                    c,
+                );
+            }
+            let mut targs = Vec::new();
+            let mut map: HashMap<String, RTy> = HashMap::new();
+            for ((an, aty), ae) in tpl.v.args.iter().zip(pos.iter()) {
+                let actual = self.expr(ae, env, loops)?;
+                self.unify_generic(&aty.v, &actual.ty, &params, &mut map, ae.line, ae.col)?;
+                targs.push(actual);
+                let _ = an;
+            }
+            let old_map = std::mem::replace(&mut self.gmap, map.clone());
+            for p in &params {
+                if !map.contains_key(p) {
+                    self.gmap = old_map;
+                    return diag(
+                        format!("cannot infer generic type parameter `{p}` for `{name}`"),
+                        l,
+                        c,
+                    );
+                }
+            }
+            let mut want_args = Vec::new();
+            for ((an, aty), actual) in tpl.v.args.iter().zip(targs.iter()) {
+                let want = self.resolve(&aty.v, aty.line, aty.col)?;
+                if want != actual.ty {
+                    return diag(
+                        format!(
+                            "{name} arg {} wants {}, found {}",
+                            an.v,
+                            self.show(&want),
+                            self.show(&actual.ty)
+                        ),
+                        l,
+                        c,
+                    );
+                }
+                want_args.push((an.v.clone(), want));
+            }
+            let ret = match &tpl.v.ret {
+                Some(rt) => self.resolve(&rt.v, rt.line, rt.col)?,
+                None => RTy::Unit,
+            };
+            let cache_key = (
+                name.to_string(),
+                targs
+                    .iter()
+                    .map(|t| self.show(&t.ty))
+                    .collect::<Vec<_>>(),
+            );
+            if let Some(&fi) = self.generic_cache.get(&cache_key) {
+                if let Some(ef) = self.generic_effects.get(&fi).cloned() {
+                    for c in ef.caps {
+                        self.direct_caps[self.cur_fn].push(c);
+                    }
+                    for c in ef.callees {
+                        self.callees[self.cur_fn].insert(c);
+                    }
+                    if ef.stoch.is_some() && self.direct_stoch[self.cur_fn].is_none() {
+                        self.direct_stoch[self.cur_fn] = ef.stoch;
+                    }
+                    if ef.steer.is_some() && self.direct_steering[self.cur_fn].is_none() {
+                        self.direct_steering[self.cur_fn] = ef.steer;
+                    }
+                }
+                return Ok(HT {
+                    e: HE::Call(fi, targs),
+                    ty: ret,
+                });
+            }
+            // Monomorphic recursion hits `generic_cache` above. Polymorphic
+            // recursion creates a new concrete instance per type; allow deep
+            // finite chains and report the exact limit if a program is truly
+            // non-regular (each level introduces a fresh type).
+            const MAX_GENERIC_INSTANTIATION_DEPTH: usize = 128;
+            if self.generic_depth >= MAX_GENERIC_INSTANTIATION_DEPTH {
+                return diag(
+                    format!(
+                        "generic host fn instantiation depth exceeded ({MAX_GENERIC_INSTANTIATION_DEPTH}) for `{name}` — non-regular polymorphic recursion cannot be monomorphized"
+                    ),
+                    l,
+                    c,
+                );
+            }
+            let caps_start = self.direct_caps[self.cur_fn].len();
+            let callees_before = self.callees[self.cur_fn].clone();
+            let stoch_before = self.direct_stoch[self.cur_fn].clone();
+            let steer_before = self.direct_steering[self.cur_fn].clone();
+            let fi_idx = self.base_nfns + self.extra_fns.len();
+            let fi = fi_idx as u32;
+            self.generic_cache.insert(cache_key, fi);
+            self.extra_fns.push(HFnT {
+                name: format!("{name}__mono_{fi_idx}"),
+                args: want_args.clone(),
+                ret: ret.clone(),
+                is_reflex: false,
+                det: true,
+                caps: Vec::new(),
+                body: Vec::new(),
+            });
+            self.generic_depth += 1;
+            let mut fenv: HEnv = vec![HashMap::new()];
+            for (an, rt) in &want_args {
+                bind(&mut fenv, an, rt.clone(), false);
+            }
+            let body_res = (|| -> CResult<Vec<HS>> {
+                let body = self.stmts(&tpl.v.body, &mut fenv, &ret, loops)?;
+                check_linear_consumed(&fenv, tpl.line, tpl.col)?;
+                if ret != RTy::Unit && !definitely_returns(&body) {
+                    return diag(
+                        format!("{name} may reach its end without returning {}", self.show(&ret)),
+                        tpl.line,
+                        tpl.col,
+                    );
+                }
+                Ok(body)
+            })();
+            let body = match body_res {
+                Ok(b) => b,
+                Err(e) => {
+                    self.gmap = old_map;
+                    self.generic_depth -= 1;
+                    self.generic_cache.retain(|_, v| *v != fi);
+                    self.extra_fns.remove(fi_idx - self.base_nfns);
+                    return Err(e);
+                }
+            };
+            let mut ef = GenEffects::default();
+            ef.caps = self.direct_caps[self.cur_fn][caps_start..].to_vec();
+            ef.callees = self.callees[self.cur_fn]
+                .difference(&callees_before)
+                .cloned()
+                .collect();
+            if self.direct_stoch[self.cur_fn] != stoch_before {
+                ef.stoch = self.direct_stoch[self.cur_fn].clone();
+            }
+            if self.direct_steering[self.cur_fn] != steer_before {
+                ef.steer = self.direct_steering[self.cur_fn].clone();
+            }
+            self.generic_effects.insert(fi, ef);
+            self.generic_depth -= 1;
+            self.gmap = old_map;
+            self.extra_fns[fi_idx - self.base_nfns].body = body;
+            return Ok(HT {
+                e: HE::Call(fi, targs),
+                ty: ret,
+            });
+        }
         // enum variant constructor: `Decision::Hold(reason)`
         if let Some((ei, vi, ptys)) = self.find_enum_variant(name) {
             if pos.len() != ptys.len() {
@@ -1158,7 +1893,7 @@ impl Hk {
             }
             let mut targs = Vec::new();
             for (i, (want, ae)) in ptys.iter().zip(pos.iter()).enumerate() {
-                let t = self.expr(ae, env, loops)?;
+                let t = self.expr_expected(ae, env, loops, Some(want))?;
                 if &t.ty != want {
                     return diag(
                         format!(
@@ -1177,6 +1912,133 @@ impl Hk {
                 ty: RTy::Enum(ei),
             });
         }
+        // program-typed variable — `p(x)` where p: ane(...) -> ...
+        if let Some(b) = lookup(env, name) {
+            if let RTy::AneFn(pargs, pret) = &b.ty {
+            let (pargs, pret) = (pargs.clone(), pret.clone());
+            if pos.len() != pargs.len() {
+                return diag(
+                    format!("{name} expects {} args, found {}", pargs.len(), pos.len()),
+                    l,
+                    c,
+                );
+            }
+            if self.direct_steering[self.cur_fn].is_none() {
+                self.direct_steering[self.cur_fn] =
+                    Some((format!("dynamic ane call `{name}`"), l, c));
+            }
+            let callee = HT {
+                e: HE::Var(name.to_string()),
+                ty: RTy::AneFn(pargs.clone(), pret.clone()),
+            };
+            let mut targs = Vec::new();
+            for (i, (want, ae)) in pargs.iter().zip(pos.iter()).enumerate() {
+                let t = self.expr_expected(ae, env, loops, Some(want))?;
+                if &t.ty != want {
+                    return diag(
+                        format!(
+                            "{name} arg {i} wants {}, found {}",
+                            self.show(want),
+                            self.show(&t.ty)
+                        ),
+                        ae.line,
+                        ae.col,
+                    );
+                }
+                targs.push(t);
+            }
+            return Ok(HT {
+                ty: (*pret).clone(),
+                e: HE::CallDyn(Box::new(callee), targs),
+            });
+            }
+        }
+
+        // static trait/impl method dispatch: `recv.method(...)` was
+        // desugared to `method(recv, ...)`. Select `Type::method` by the
+        // receiver's declared struct/enum type. For complex receivers, probe
+        // the expression once in a cloned env when no direct callable matches.
+        if let Some(recv) = pos.first() {
+            // Dispatch `recv.method(...)` (parser-desugared to
+            // `method(recv, ...)`) for any receiver type that has an
+            // `impl` block — primitives, vecs, maps, structs, and enums.
+            let mut tname = match &recv.v {
+                Expr::Ident(n) => lookup(env, n).map(|b| self.show(&b.ty)),
+                Expr::StructLit(n, _) => Some(n.v.clone()),
+                _ => None,
+            };
+            let mut prefirst: Option<HT> = None;
+            let mut probed = false;
+            let saved_caps = self.direct_caps[self.cur_fn].len();
+            let saved_stoch = self.direct_stoch[self.cur_fn].clone();
+            let saved_steer = self.direct_steering[self.cur_fn].clone();
+            if tname.is_none()
+                && !self.fns.contains_key(name)
+                && !NATIVE_NAMES.iter().any(|n| *n == name)
+                && !self.progs.contains_key(name)
+                && !self.ext_map.contains_key(name)
+                && !self.generic_decls.contains_key(name)
+            {
+                let mut probe_env = env.clone();
+                if let Ok(t) = self.expr(recv, &mut probe_env, loops) {
+                    probed = true;
+                    tname = Some(self.show(&t.ty));
+                    prefirst = Some(t);
+                }
+            }
+            let target = tname.map(|tn| format!("{tn}::{name}"));
+            if let Some(mangled) = target {
+                if let Some(&fi) = self.fns.get(&mangled) {
+                    let f = self.fndecl[fi as usize].clone();
+                    if pos.len() != f.args.len() {
+                        return diag(
+                            format!("{mangled} expects {} args, found {}", f.args.len(), pos.len()),
+                            l,
+                            c,
+                        );
+                    }
+                    self.callees[self.cur_fn].insert((fi as usize, l, c));
+                    let mut targs = Vec::new();
+                    for (i, ((an, aty), ae)) in f.args.iter().zip(pos.iter()).enumerate() {
+                        let want = self.resolve(&aty.v, aty.line, aty.col)?;
+                        let t = if i == 0 {
+                            match prefirst.take() {
+                                Some(t) => t,
+                                None => self.expr_expected(ae, env, loops, Some(&want))?,
+                            }
+                        } else {
+                            self.expr_expected(ae, env, loops, Some(&want))?
+                        };
+                        if t.ty != want {
+                            return diag(
+                                format!(
+                                    "{mangled} arg {} wants {}, found {}",
+                                    an.v,
+                                    self.show(&want),
+                                    self.show(&t.ty)
+                                ),
+                                ae.line,
+                                ae.col,
+                            );
+                        }
+                        targs.push(t);
+                    }
+                    let ret = match &f.ret {
+                        Some(rt) => self.resolve(&rt.v, rt.line, rt.col)?,
+                        None => RTy::Unit,
+                    };
+                    return Ok(HT {
+                        e: HE::Call(fi, targs),
+                        ty: ret,
+                    });
+                }
+            }
+            if probed {
+                self.direct_caps[self.cur_fn].truncate(saved_caps);
+                self.direct_stoch[self.cur_fn] = saved_stoch;
+                self.direct_steering[self.cur_fn] = saved_steer;
+            }
+        }
         // host fn?
         if let Some(&fi) = self.fns.get(name) {
             let f = self.fndecl[fi as usize].clone();
@@ -1191,7 +2053,7 @@ impl Hk {
             let mut targs = Vec::new();
             for ((an, aty), ae) in f.args.iter().zip(pos.iter()) {
                 let want = self.resolve(&aty.v, aty.line, aty.col)?;
-                let t = self.expr(ae, env, loops)?;
+                let t = self.expr_expected(ae, env, loops, Some(&want))?;
                 if t.ty != want {
                     return diag(
                         format!(
@@ -1237,7 +2099,7 @@ impl Hk {
             }
             let mut targs = Vec::new();
             for (i, (want, ae)) in ext.args.iter().zip(pos.iter()).enumerate() {
-                let t = self.expr(ae, env, loops)?;
+                let t = self.expr_expected(ae, env, loops, Some(want))?;
                 if &t.ty != want {
                     return diag(
                         format!(
@@ -1271,7 +2133,7 @@ impl Hk {
             }
             let mut targs = Vec::new();
             for (i, (want, ae)) in pargs.iter().zip(pos.iter()).enumerate() {
-                let t = self.expr(ae, env, loops)?;
+                let t = self.expr_expected(ae, env, loops, Some(want))?;
                 if &t.ty != want {
                     return diag(
                         format!(
@@ -1310,47 +2172,6 @@ impl Hk {
                 e: HE::Native(ni as u32, targs),
                 ty,
             });
-        }
-        // program-typed variable — `p(x)` where p: ane(...) -> ...
-        if let Some(b) = lookup(env, name) {
-            if let RTy::AneFn(pargs, pret) = &b.ty {
-            let (pargs, pret) = (pargs.clone(), pret.clone());
-            if pos.len() != pargs.len() {
-                return diag(
-                    format!("{name} expects {} args, found {}", pargs.len(), pos.len()),
-                    l,
-                    c,
-                );
-            }
-            if self.direct_steering[self.cur_fn].is_none() {
-                self.direct_steering[self.cur_fn] =
-                    Some((format!("dynamic ane call `{name}`"), l, c));
-            }
-            let callee = HT {
-                e: HE::Var(name.to_string()),
-                ty: RTy::AneFn(pargs.clone(), pret.clone()),
-            };
-            let mut targs = Vec::new();
-            for (i, (want, ae)) in pargs.iter().zip(pos.iter()).enumerate() {
-                let t = self.expr(ae, env, loops)?;
-                if &t.ty != want {
-                    return diag(
-                        format!(
-                            "{name} arg {i} wants {}, found {}",
-                            self.show(want),
-                            self.show(&t.ty)
-                        ),
-                        ae.line,
-                        ae.col,
-                    );
-                }
-                targs.push(t);
-            }
-            return Ok(HT {
-                ty: (*pret).clone(),
-                e: HE::CallDyn(Box::new(callee), targs),
-            });
-            }
         }
         diag(format!("unknown function {name:?}"), l, c)
     }
@@ -1841,15 +2662,185 @@ impl Hk {
         }
     }
 
+    /// Build a boolean condition and binding list for a nested pattern
+    /// against an already-evaluated value `recv`. Supports literals, ranges,
+    /// wildcards, bindings, struct destructuring, and or-patterns without
+    /// bindings.
+    fn pattern_cond(
+        &self,
+        recv: &HT,
+        pat: &Pat,
+        binds: &mut Vec<(String, RTy, HT)>,
+        l: usize,
+        c: usize,
+    ) -> CResult<Option<HT>> {
+        let eq = |a: HT, b: HT| HT {
+            e: HE::Bin(BinOp::Eq, Box::new(a), Box::new(b)),
+            ty: RTy::Bool,
+        };
+        match pat {
+            Pat::Wildcard(..) => Ok(None),
+            Pat::Binding(name) => {
+                binds.push((name.v.clone(), recv.ty.clone(), recv.clone()));
+                Ok(None)
+            }
+            Pat::LitInt(n) => {
+                if recv.ty != RTy::I64 {
+                    return diag("integer pattern on non-i64 value", l, c);
+                }
+                Ok(Some(eq(
+                    recv.clone(),
+                    HT { e: HE::I64(*n), ty: RTy::I64 },
+                )))
+            }
+            Pat::LitBool(b) => {
+                if recv.ty != RTy::Bool {
+                    return diag("bool pattern on non-bool value", l, c);
+                }
+                Ok(Some(eq(
+                    recv.clone(),
+                    HT { e: HE::Bool(*b), ty: RTy::Bool },
+                )))
+            }
+            Pat::LitStr(s) => {
+                if recv.ty != RTy::Str {
+                    return diag("string pattern on non-str value", l, c);
+                }
+                Ok(Some(eq(
+                    recv.clone(),
+                    HT { e: HE::Str(s.clone()), ty: RTy::Str },
+                )))
+            }
+            Pat::Range { lo, hi, inclusive } => {
+                if recv.ty != RTy::I64 {
+                    return diag("range pattern on non-i64 value", l, c);
+                }
+                let mut cond: Option<HT> = None;
+                if let Some(lo) = lo {
+                    let c1 = HT {
+                        e: HE::Bin(
+                            BinOp::Ge,
+                            Box::new(recv.clone()),
+                            Box::new(HT { e: HE::I64(*lo), ty: RTy::I64 }),
+                        ),
+                        ty: RTy::Bool,
+                    };
+                    cond = Some(c1);
+                }
+                if let Some(hi) = hi {
+                    let c2 = HT {
+                        e: HE::Bin(
+                            if *inclusive { BinOp::Le } else { BinOp::Lt },
+                            Box::new(recv.clone()),
+                            Box::new(HT { e: HE::I64(*hi), ty: RTy::I64 }),
+                        ),
+                        ty: RTy::Bool,
+                    };
+                    cond = Some(match cond {
+                        Some(prev) => HT {
+                            e: HE::Bin(BinOp::And, Box::new(prev), Box::new(c2)),
+                            ty: RTy::Bool,
+                        },
+                        None => c2,
+                    });
+                }
+                Ok(cond)
+            }
+            Pat::Struct { name, fields } => {
+                let si = match &recv.ty {
+                    RTy::Struct(si) => *si as usize,
+                    other => {
+                        return diag(
+                            format!("struct pattern on non-struct value {}", self.show(other)),
+                            l,
+                            c,
+                        )
+                    }
+                };
+                let sdef = self.structs[si].clone();
+                if !name.v.is_empty() && name.v != sdef.0 && name.v.rsplit("::").next() != Some(sdef.0.as_str()) {
+                    return diag(
+                        format!("struct pattern `{}` does not match {}", name.v, sdef.0),
+                        l,
+                        c,
+                    );
+                }
+                let mut cond: Option<HT> = None;
+                for (fname, fpat) in fields {
+                    let fi = sdef
+                        .1
+                        .iter()
+                        .position(|(n, _)| n == &fname.v)
+                        .ok_or(())
+                        .map_err(|_| Diag {
+                            msg: format!("struct {} has no field {}", sdef.0, fname.v),
+                            line: fname.line,
+                            col: fname.col,
+                        })?;
+                    let fty = sdef.1[fi].1.clone();
+                    let fval = HT {
+                        e: HE::Field(Box::new(recv.clone()), fi as u32),
+                        ty: fty,
+                    };
+                    if let Some(fc) = self.pattern_cond(&fval, fpat, binds, l, c)? {
+                        cond = Some(match cond {
+                            Some(prev) => HT {
+                                e: HE::Bin(BinOp::And, Box::new(prev), Box::new(fc)),
+                                ty: RTy::Bool,
+                            },
+                            None => fc,
+                        });
+                    }
+                }
+                Ok(cond)
+            }
+            Pat::Or(alts) => {
+                let mut cond: Option<HT> = None;
+                let mut all_binds: Option<Vec<(String, RTy, HT)>> = None;
+                for alt in alts {
+                    let mut ab = Vec::new();
+                    let ac = self.pattern_cond(recv, alt, &mut ab, l, c)?;
+                    if !ab.is_empty() {
+                        return diag("or-pattern alternatives cannot bind variables", l, c);
+                    }
+                    if all_binds.is_none() { all_binds = Some(ab); }
+                    if let Some(c1) = ac {
+                        cond = Some(match cond {
+                            Some(prev) => HT {
+                                e: HE::Bin(BinOp::Or, Box::new(prev), Box::new(c1)),
+                                ty: RTy::Bool,
+                            },
+                            None => c1,
+                        });
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Ok(cond)
+            }
+            Pat::Variant { name, .. } => diag(
+                format!(
+                    "nested enum variant pattern `{}` is only supported at the top level of a match on that enum",
+                    name.v
+                ),
+                l,
+                c,
+            ),
+        }
+    }
+
     fn stmts(
         &mut self,
-        body: &[Sp<Stmt>],
+        body_in: &[Sp<Stmt>],
         env: &mut HEnv,
         ret: &RTy,
         loops: usize,
     ) -> CResult<Vec<HS>> {
+        let mut body: Vec<Sp<Stmt>> = body_in.to_vec();
         let mut out = Vec::new();
-        for (i, s) in body.iter().enumerate() {
+        let mut i = 0usize;
+        while i < body.len() {
+            let s = body[i].clone();
             // `let x = e?` — try/propagate. Desugars continuation-style:
             //   match e { Enum::Ok(x) => { <rest of block> },
             //             Enum::Err(__e) => { return Enum::Err(__e) } }
@@ -1939,7 +2930,31 @@ impl Hk {
                     return Ok(out);
                 }
             }
-            out.push(self.stmt(s, env, ret, loops)?);
+            let mut tmp = format!("__try_v{}", self.try_seq);
+            while lookup(env, &tmp).is_some() {
+                self.try_seq += 1;
+                tmp = format!("__try_v{}", self.try_seq);
+            }
+            if let Some(try_expr) = hoist_try_in_stmt(&mut body[i], &tmp) {
+                self.try_seq += 1;
+                let l = try_expr.line;
+                let c = try_expr.col;
+                let synthetic = sp(
+                    Stmt::Let {
+                        name: sp(tmp, l, c),
+                        hty: None,
+                        ty: None,
+                        mutable: false,
+                        expr: try_expr,
+                    },
+                    l,
+                    c,
+                );
+                body.insert(i, synthetic);
+                continue;
+            }
+            out.push(self.stmt(&body[i], env, ret, loops)?);
+            i += 1;
         }
         Ok(out)
     }
@@ -1996,9 +3011,13 @@ impl Hk {
                         }
                     }
                 }
-                let te = self.expr(expr, env, loops)?;
+                let expected = match hty {
+                    Some(ht) => Some(self.resolve(&ht.v, ht.line, ht.col)?),
+                    None => None,
+                };
+                let te = self.expr_expected(expr, env, loops, expected.as_ref())?;
                 if let Some(ht) = hty {
-                    let want = self.resolve(&ht.v, ht.line, ht.col)?;
+                    let want = expected.clone().unwrap();
                     if want != te.ty {
                         return diag(
                             format!(
@@ -2208,103 +3227,196 @@ impl Hk {
             Stmt::Match { expr, arms } => {
                 let te = self.expr(expr, env, loops)?;
                 let before = env.clone();
-                let ei = match te.ty {
-                    RTy::Enum(ei) => ei as usize,
-                    _ => {
-                        return diag(
-                            format!("match requires an enum value, found {}", self.show(&te.ty)),
-                            expr.line,
-                            expr.col,
-                        )
-                    }
-                };
-                let (ename, variants) = self.enums[ei].clone();
-                let mut covered = HashSet::new();
-                let mut has_wild = false;
-                let mut tarms = Vec::new();
-                for (pat, body) in arms {
-                    match pat {
-                        Pat::Wildcard(_, _) => {
-                            has_wild = true;
-                            *env = before.clone();
-                            env.push(HashMap::new());
-                            let tb = self.stmts(body, env, ret, loops)?;
-                            pop_scope_checked(env, l, c)?;
-                            check_outer_linear_unchanged(&before, env, l, c)?;
-                            tarms.push((None, Vec::new(), tb));
-                        }
-                        Pat::Variant { name, binds } => {
-                            let vname = match name.v.split_once("::") {
-                                Some((en, vn)) => {
-                                    if en != ename {
+                if let RTy::Enum(ei) = te.ty.clone() {
+                    let ei = ei as usize;
+                    let (ename, variants) = self.enums[ei].clone();
+                    let mut covered = HashSet::new();
+                    let mut has_wild = false;
+                    let mut tarms = Vec::new();
+                    for (pat, body) in arms {
+                        let mut leaves = Vec::new();
+                        flatten_pat(pat, &mut leaves);
+                        for leaf in leaves {
+                            match leaf {
+                                Pat::Wildcard(_, _) => {
+                                    has_wild = true;
+                                    *env = before.clone();
+                                    env.push(HashMap::new());
+                                    let tb = self.stmts(body, env, ret, loops)?;
+                                    pop_scope_checked(env, l, c)?;
+                                    check_outer_linear_unchanged(&before, env, l, c)?;
+                                    tarms.push((None, Vec::new(), tb));
+                                }
+                                Pat::Variant { name, binds } => {
+                                    let vname = match name.v.split_once("::") {
+                                        Some((en, vn)) => {
+                                            if en != ename {
+                                                return diag(
+                                                    format!("pattern {} is not a variant of {ename}", name.v),
+                                                    name.line,
+                                                    name.col,
+                                                );
+                                            }
+                                            vn
+                                        }
+                                        None => name.v.as_str(),
+                                    };
+                                    let vi = variants
+                                        .iter()
+                                        .position(|(vn, _)| vn == vname)
+                                        .ok_or(())
+                                        .map_err(|_| Diag {
+                                            msg: format!("enum {ename} has no variant {vname}"),
+                                            line: name.line,
+                                            col: name.col,
+                                        })?;
+                                    let ptys = &variants[vi].1;
+                                    if binds.len() != ptys.len() {
                                         return diag(
                                             format!(
-                                                "pattern {} is not a variant of {ename}",
-                                                name.v
+                                                "{ename}::{vname} has {} payload field(s), pattern binds {}",
+                                                ptys.len(),
+                                                binds.len()
                                             ),
                                             name.line,
                                             name.col,
                                         );
                                     }
-                                    vn
+                                    covered.insert(vi);
+                                    *env = before.clone();
+                                    env.push(HashMap::new());
+                                    let mut tbinds = Vec::new();
+                                    for (b, pty) in binds.iter().zip(ptys.iter()) {
+                                        bind(env, &b.v, pty.clone(), false);
+                                        tbinds.push((b.v.clone(), pty.clone()));
+                                    }
+                                    let tb = self.stmts(body, env, ret, loops)?;
+                                    pop_scope_checked(env, l, c)?;
+                                    check_outer_linear_unchanged(&before, env, l, c)?;
+                                    tarms.push((Some(vi as u32), tbinds, tb));
                                 }
-                                None => name.v.as_str(),
-                            };
-                            let vi = variants
-                                .iter()
-                                .position(|(vn, _)| vn == vname)
-                                .ok_or(())
-                                .map_err(|_| Diag {
-                                    msg: format!("enum {ename} has no variant {vname}"),
-                                    line: name.line,
-                                    col: name.col,
-                                })?;
-                            let ptys = &variants[vi].1;
-                            if binds.len() != ptys.len() {
+                                Pat::Binding(b) => {
+                                    return diag(
+                                        "whole-enum binding patterns are not supported; use a variant pattern or `_`",
+                                        b.line,
+                                        b.col,
+                                    );
+                                }
+                                Pat::LitInt(_) | Pat::LitBool(_) | Pat::LitStr(_) => {
+                                    return diag(
+                                        "literal pattern used on an enum value",
+                                        l,
+                                        c,
+                                    )
+                                }
+                                Pat::Range { .. } | Pat::Struct { .. } => {
+                                    return diag("pattern does not match an enum value", l, c)
+                                }
+                                Pat::Or(_) => unreachable!(),
+                            }
+                        }
+                    }
+                    if !has_wild {
+                        for (vi, (vname, _)) in variants.iter().enumerate() {
+                            if !covered.contains(&vi) {
                                 return diag(
-                                    format!(
-                                        "{ename}::{vname} has {} payload field(s), pattern binds {}",
-                                        ptys.len(),
-                                        binds.len()
-                                    ),
-                                    name.line,
-                                    name.col,
+                                    format!("non-exhaustive match on {ename}: missing variant `{ename}::{vname}`"),
+                                    l,
+                                    c,
                                 );
                             }
-                            covered.insert(vi);
+                        }
+                    }
+                    check_outer_linear_unchanged(&before, env, l, c)?;
+                    *env = before;
+                    Ok(HS::Match { expr: te, arms: tarms })
+                } else if matches!(te.ty, RTy::I64 | RTy::Bool | RTy::Str | RTy::Struct(_)) {
+                    let scrut_ty = te.ty.clone();
+                    let temp = format!("__match_lit{}", self.try_seq);
+                    self.try_seq += 1;
+                    let temp_ht = HT { e: HE::Var(temp.clone()), ty: scrut_ty.clone() };
+                    let mut cond_arms: Vec<(HT, Vec<HS>)> = Vec::new();
+                    let mut wild: Option<Vec<HS>> = None;
+                    let mut bool_true = false;
+                    let mut bool_false = false;
+                    for (pat, body) in arms {
+                        let mut leaves = Vec::new();
+                        flatten_pat(pat, &mut leaves);
+                        for leaf in leaves {
+                            let mut binds: Vec<(String, RTy, HT)> = Vec::new();
+                            let cond_opt = self.pattern_cond(&temp_ht, &leaf, &mut binds, l, c)?;
                             *env = before.clone();
                             env.push(HashMap::new());
-                            let mut tbinds = Vec::new();
-                            for (b, pty) in binds.iter().zip(ptys.iter()) {
-                                bind(env, &b.v, pty.clone(), false);
-                                tbinds.push((b.v.clone(), pty.clone()));
+                            for (bn, bt, _) in &binds {
+                                bind(env, bn, bt.clone(), false);
                             }
                             let tb = self.stmts(body, env, ret, loops)?;
                             pop_scope_checked(env, l, c)?;
                             check_outer_linear_unchanged(&before, env, l, c)?;
-                            tarms.push((Some(vi as u32), tbinds, tb));
+                            *env = before.clone();
+                            let mut arm_stmts: Vec<HS> = binds
+                                .into_iter()
+                                .map(|(bn, _, h)| HS::Let {
+                                    name: bn,
+                                    mutable: false,
+                                    expr: h,
+                                })
+                                .collect();
+                            arm_stmts.extend(tb);
+                            if let Pat::LitBool(b) = &leaf {
+                                if *b { bool_true = true; } else { bool_false = true; }
+                            }
+                            match cond_opt {
+                                None => {
+                                    if wild.is_some() {
+                                        return diag("duplicate wildcard match arm", l, c);
+                                    }
+                                    if !cond_arms.is_empty() {
+                                        // wildcard must be last; records arms already seen
+                                    }
+                                    wild = Some(arm_stmts);
+                                }
+                                Some(cond) => {
+                                    if wild.is_some() {
+                                        return diag("wildcard match arm must be last", l, c);
+                                    }
+                                    cond_arms.push((cond, arm_stmts));
+                                }
+                            }
                         }
                     }
-                }
-                if !has_wild {
-                    for (vi, (vname, _)) in variants.iter().enumerate() {
-                        if !covered.contains(&vi) {
-                            return diag(
-                                format!(
-                                    "non-exhaustive match on {ename}: missing variant `{ename}::{vname}`"
-                                ),
-                                l,
-                                c,
-                            );
+                    if wild.is_none() {
+                        if matches!(scrut_ty, RTy::Bool) && bool_true && bool_false {
+                            // exhaustive without a wildcard
+                        } else if matches!(scrut_ty, RTy::Bool) {
+                            return diag("non-exhaustive match on bool: add true/false or `_`", l, c);
+                        } else {
+                            return diag("non-exhaustive match: add a wildcard `_` arm", l, c);
                         }
                     }
+                    let mut chain: Vec<HS> = match wild {
+                        Some(w) => w,
+                        None => vec![HS::Return(None)],
+                    };
+                    for (cond, arm) in cond_arms.into_iter().rev() {
+                        chain = vec![HS::If { cond, then: arm, els: chain }];
+                    }
+                    let mut then = vec![HS::Let { name: temp, mutable: false, expr: te }];
+                    then.extend(chain);
+                    check_outer_linear_unchanged(&before, env, l, c)?;
+                    *env = before;
+                    Ok(HS::If {
+                        cond: HT { e: HE::Bool(true), ty: RTy::Bool },
+                        then,
+                        els: Vec::new(),
+                    })
+                } else {
+                    diag(
+                        format!("match requires an enum, scalar, or struct value, found {}", self.show(&te.ty)),
+                        expr.line,
+                        expr.col,
+                    )
                 }
-                check_outer_linear_unchanged(&before, env, l, c)?;
-                *env = before;
-                Ok(HS::Match {
-                    expr: te,
-                    arms: tarms,
-                })
             }
             Stmt::While { cond, body } => {
                 let tc = self.expr(cond, env, loops)?;
@@ -2357,7 +3469,7 @@ impl Hk {
             }
             Stmt::Return(e) => {
                 let te = match e {
-                    Some(e) => Some(self.expr(e, env, loops)?),
+                    Some(e) => Some(self.expr_expected(e, env, loops, Some(ret))?),
                     None => None,
                 };
                 match (ret, &te) {
@@ -2566,8 +3678,12 @@ fn definitely_returns(stmts: &[HS]) -> bool {
         return true;
     }
     match stmts.last() {
-        Some(HS::If { then, els, .. }) => {
-            !els.is_empty() && definitely_returns(then) && definitely_returns(els)
+        Some(HS::If { cond, then, els }) => {
+            if matches!(&cond.e, HE::Bool(true)) && els.is_empty() {
+                definitely_returns(then)
+            } else {
+                !els.is_empty() && definitely_returns(then) && definitely_returns(els)
+            }
         }
         Some(HS::Match { arms, .. }) => {
             !arms.is_empty() && arms.iter().all(|(_, _, b)| definitely_returns(b))
@@ -2577,6 +3693,10 @@ fn definitely_returns(stmts: &[HS]) -> bool {
 }
 
 /// check the host stratum against the ane programs it can call.
+///
+/// Generic instantiation is recursive and can build deeply nested concrete
+/// types (and clone templates); run it on a dedicated stack so deep, finite
+/// polymorphic instantiations do not exhaust the caller's default stack.
 pub(crate) fn check(
     p: &Program,
     hostfns: &[Sp<HFn>],
@@ -2588,11 +3708,80 @@ pub(crate) fn check(
     ane: &[(String, TProgram)],
     tables: &[(String, Ty, Option<String>)],
 ) -> CResult<HProgram> {
-    let nfns = hostfns.len();
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("hostck".into())
+            .stack_size(128 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                check_inner(
+                    p,
+                    hostfns,
+                    externs,
+                    structs,
+                    enums,
+                    declared_caps,
+                    ck,
+                    ane,
+                    tables,
+                )
+            })
+            .map_err(|e| Diag {
+                msg: format!("cannot start host typechecker: {e}"),
+                line: 0,
+                col: 0,
+            })?;
+        match handle.join() {
+            Ok(r) => r,
+            Err(_) => diag("host typechecker panicked", 0, 0),
+        }
+    })
+}
+
+fn check_inner(
+    p: &Program,
+    hostfns: &[Sp<HFn>],
+    externs: &[Sp<ExternFn>],
+    structs: &[(String, Vec<(String, HTy)>)],
+    enums: &[(String, Vec<(String, Vec<HTy>)>)],
+    declared_caps: &[String],
+    ck: &Ck,
+    ane: &[(String, TProgram)],
+    tables: &[(String, Ty, Option<String>)],
+) -> CResult<HProgram> {
+    // Separate closure templates and generic host fns from ordinary host
+    // fns. Closure/generic bodies are typechecked on demand at their use
+    // sites and appended to HProgram.fns as synthetic instances.
+    let mut normals: Vec<Sp<HFn>> = Vec::new();
+    let mut closure_templates: HashMap<String, Sp<HFn>> = HashMap::new();
+    let mut generic_decls: HashMap<String, (Sp<HFn>, Vec<String>)> = HashMap::new();
+    // Generic host functions carry explicit type parameters in the AST
+    // (`Decl::GenericHostFn`); they are registered here, not disguised as
+    // synthetic capabilities. `typeck` leaves these declarations alone
+    // (its collect pass only needs ordinary host fns), so scan the program.
+    for d in &p.decls {
+        if let Decl::GenericHostFn { func, typarams } = d {
+            if func.v.name == "main" {
+                return diag("`main` cannot be generic", func.line, func.col);
+            }
+            let tps: Vec<String> = typarams.iter().map(|t| t.v.clone()).collect();
+            generic_decls.insert(func.v.name.clone(), (func.clone(), tps));
+        }
+    }
+    for f in hostfns {
+        if f.v.name.starts_with("__closure_") {
+            closure_templates.insert(f.v.name.clone(), f.clone());
+            continue;
+        }
+        if generic_decls.contains_key(&f.v.name) {
+            continue;
+        }
+        normals.push(f.clone());
+    }
+    let nfns = normals.len();
     let mut hk = Hk {
         fns: HashMap::new(),
-        fndecl: hostfns.iter().map(|f| f.v.clone()).collect(),
-        fnlocs: hostfns.iter().map(|f| (f.line, f.col)).collect(),
+        fndecl: normals.iter().map(|f| f.v.clone()).collect(),
+        fnlocs: normals.iter().map(|f| (f.line, f.col)).collect(),
         externs: Vec::new(),
         ext_map: HashMap::new(),
         structs: Vec::new(),
@@ -2608,6 +3797,15 @@ pub(crate) fn check(
         direct_caps: vec![Vec::new(); nfns],
         direct_stoch: vec![None; nfns],
         direct_steering: vec![None; nfns],
+        try_seq: 0,
+        gmap: HashMap::new(),
+        closure_templates,
+        generic_decls,
+        base_nfns: nfns,
+        extra_fns: Vec::new(),
+        generic_depth: 0,
+        generic_cache: HashMap::new(),
+        generic_effects: HashMap::new(),
     };
     // `uncall` resolution — every `rev fn` maps to its inverse program:
     // the `inv` clause's declared name, else the derived `{name}_inv`.
@@ -2896,7 +4094,7 @@ pub(crate) fn check(
             Some(rt) => hk.resolve(&rt.v, rt.line, rt.col)?,
             None => RTy::Unit,
         };
-        let decl = hostfns[i].clone();
+        let decl = normals[i].clone();
         if f.is_reflex && ret != RTy::Enum(reflex_ei) {
             return diag(
                 format!(
@@ -3294,8 +4492,10 @@ pub(crate) fn check(
             );
         }
     }
+    let mut all_fns = fns;
+    all_fns.extend(hk.extra_fns.clone());
     Ok(HProgram {
-        fns,
+        fns: all_fns,
         externs: hk.externs,
         structs: hk.structs,
         enums: hk.enums,
@@ -3322,4 +4522,44 @@ fn resolve_ty_pub(ty: &Ty) -> CResult<CTy> {
         );
     }
     Ok(CTy { dt: ty.dt, dims })
+}
+
+#[cfg(test)]
+mod try_propagate_tests {
+    use crate::parser;
+    use crate::typeck;
+    use crate::vm::Vm;
+
+    fn vm_of(src: &str) -> Vm {
+        let ast = parser::parse(src).expect("parse");
+        let checked = typeck::check_all(&ast).expect("check");
+        let host = checked.host.expect("host stratum");
+        Vm::new(&host, Vec::new(), &crate::lower::sha256_hex(src.as_bytes())).expect("vm")
+    }
+
+    #[test]
+    fn question_mark_works_in_assignment_and_nested_expressions() {
+        let src = r#"
+enum Res { Ok(i64), Err(str) }
+host fn add(a: i64, b: i64) -> i64 { return a + b; }
+host fn get() -> Res { return Res::Ok(7); }
+host fn bad() -> Res { return Res::Err("bad"); }
+host fn good() -> Res {
+    var x = 0;
+    x = add(get()?, 5);
+    let y = add(x, get()?);
+    return Res::Ok(y);
+}
+host fn fail() -> Res {
+    var x = 0;
+    x = bad()?;
+    return Res::Ok(x);
+}
+"#;
+        let mut vm = vm_of(src);
+        let ok = vm.call_fn("good", vec![]).expect("good runs");
+        assert!(vm.stringify(&ok).contains("19"), "got {}", vm.stringify(&ok));
+        let err = vm.call_fn("fail", vec![]).expect("fail runs");
+        assert!(vm.stringify(&err).contains("bad"), "got {}", vm.stringify(&err));
+    }
 }
